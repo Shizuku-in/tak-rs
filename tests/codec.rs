@@ -7,6 +7,18 @@ use tak::{Audio, decode, encode};
 const STEREO: &[u8] = include_bytes!("data/stereo.tak");
 const MONO: &[u8] = include_bytes!("data/bit24.tak");
 
+// Hand-built codec 0 frame checked with TAKC 2.3.3. Only the file header
+// declares the sample count. The side channel uses three residual segments.
+#[test]
+fn legacy_stereo_with_unknown_frame_header_count() {
+    let audio = decode(include_bytes!("data/legacy.tak")).unwrap();
+    assert_eq!((audio.rate, audio.bits, audio.channels), (44100, 16, 2));
+    let expected: Vec<_> = (0..257)
+        .flat_map(|i| [3 * i - 900, 3 * i + 5000 - i % 2])
+        .collect();
+    assert_eq!(audio.samples, expected);
+}
+
 #[test]
 fn reference_stereo_with_short_final_frame() {
     let samples = (0..1037)

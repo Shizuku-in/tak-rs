@@ -13,7 +13,8 @@ fn signal(rate: u32, channels: usize, bits: u32) -> Audio {
     for i in 0..16391 {
         let a = match i {
             0..1200 => 0,
-            1200..8192 => (i % 256 - 128) * (peak / 128),
+            1200..4096 => (i % 256 - 128) * (peak / 128),
+            4096..8192 => [0, peak - 1, 0, 1 - peak][i as usize % 4],
             _ => {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 (seed as i32) >> (32 - bits)

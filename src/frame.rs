@@ -3,7 +3,7 @@
 use crate::{
     Info, Result,
     bits::{Reader, Writer},
-    residual,
+    predict,
 };
 
 fn magnitude(x: i32) -> u32 {
@@ -91,8 +91,7 @@ pub fn encode(info: Info, chunk: &[i32]) -> Writer {
         out.put(values[0] as u32, info.bits - shift);
         out.put(order as u32, 2);
         out.put(0, 3);
-        out.put(0, 1);
-        residual::encode(&mut out, &values[1..], info.rate);
+        predict::encode(&mut out, &values[1..], info.rate);
     }
     if info.channels == 2 {
         out.put(stereo << 1, 4);
@@ -109,6 +108,9 @@ pub fn integrate(values: &mut [i32], order: usize) {
 }
 
 pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) -> Result<()> {
+    if info.codec == 0 && len >= 16 {
+        return crate::legacy::decode(info, len, r, samples);
+    }
     let mut planes = [Vec::new(), Vec::new()];
     let mut params = [(0, 0); 2];
     for (c, values) in planes[..info.channels].iter_mut().enumerate() {
@@ -125,10 +127,10 @@ pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) ->
         }
         values[0] = r.signed(info.bits - shift)?;
         params[c] = (shift, r.get(2)? as usize);
-        crate::predict::subframes(r, &mut values[1..], info.rate)?;
+        predict::subframes(r, &mut values[1..], info.rate)?;
     }
     if info.channels == 2 && len >= 16 {
-        crate::predict::stereo(r, &mut planes, info.rate)?;
+        predict::stereo(r, &mut planes, info.rate)?;
     }
     for (values, (shift, order)) in planes.iter_mut().zip(params) {
         integrate(values, order);

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 mod bits;
 mod frame;
+mod legacy;
 mod predict;
 mod residual;
 use bits::{Reader, Writer};
@@ -21,6 +22,7 @@ pub struct Audio {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Info {
+    codec: u32,
     rate: u32,
     channels: usize,
     bits: u32,
@@ -53,7 +55,7 @@ impl Info {
     }
 
     fn write(self, w: &mut Writer) {
-        w.put(2, 6);
+        w.put(self.codec, 6);
         w.put(0, 4);
         w.put(self.size, 4);
         w.put(self.count as u32, 24);
@@ -66,7 +68,8 @@ impl Info {
     }
 
     fn read(r: &mut Reader) -> Result<Self> {
-        if r.get(6)? != 2 {
+        let codec = r.get(6)?;
+        if !matches!(codec, 0 | 2) {
             return Err("unsupported TAK codec");
         }
         r.get(4)?;
@@ -89,6 +92,7 @@ impl Info {
             }
         }
         Self {
+            codec,
             rate,
             bits,
             channels,
@@ -111,6 +115,7 @@ pub fn encode(audio: &Audio) -> Result<Vec<u8>> {
         return Err("empty or incomplete PCM");
     }
     let info = Info {
+        codec: 2,
         rate,
         channels,
         bits,
@@ -211,7 +216,11 @@ pub fn decode(data: &[u8]) -> Result<Audio> {
             return Err("invalid final frame length");
         }
         if flags & 2 != 0 {
-            let repeated = Info::read(&mut h)?;
+            let mut repeated = Info::read(&mut h)?;
+            // Streaming encoders can finalize the sample count in metadata only.
+            if repeated.count == 0 {
+                repeated.count = info.count;
+            }
             if repeated != info {
                 return Err("inconsistent stream info");
             }

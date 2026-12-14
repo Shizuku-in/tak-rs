@@ -123,7 +123,9 @@ fn choose(values: &[i32]) -> u32 {
     }
     let mean = (sum / values.len() as u64).max(1) as u32;
     let k = mean.ilog2();
-    (2 * k + u32::from(mean > (1 << k) + (1 << k) / 3)).clamp(1, 50)
+    (2 * k + u32::from(mean > (1 << k) + (1 << k) / 3))
+        .saturating_sub(1)
+        .clamp(1, 50)
 }
 
 fn write_change(out: &mut Writer, prev: u32, mode: u32) {

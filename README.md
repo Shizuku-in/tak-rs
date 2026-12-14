@@ -1,6 +1,6 @@
 # tak-rs
 
-TAK lossless audio codec for 16-bit and 24-bit mono or stereo PCM.
+TAK lossless audio codec for 16-bit and 24-bit mono or stereo PCM. Encodes TAK 2.x and decodes TAK 1.x and 2.x.
 
 ## Usage
 
