@@ -261,11 +261,10 @@ impl SeekTable {
             return Err(InvalidData("invalid seek table length"));
         }
         // Frame zero is implicit. Each entry is a 40-bit offset from it.
-        let mut offsets = Vec::with_capacity(count + 1);
-        offsets.push(0);
+        let mut offsets = Vec::with_capacity(count);
         for &[a, b, c, d, e] in entries.as_chunks::<5>().0 {
             let offset = u64::from_le_bytes([a, b, c, d, e, 0, 0, 0]);
-            if offset <= *offsets.last().unwrap() {
+            if offset <= offsets.last().copied().unwrap_or(0) {
                 return Err(InvalidData("unordered seek table"));
             }
             offsets.push(offset);

@@ -23,6 +23,7 @@ pub struct Decoder<R> {
     metadata: Metadata,
     samples: Vec<i32>,
     scratch: frame::Scratch,
+    index: crate::seek::Index,
     position: u64,
     offset: u64,
     state: State,
@@ -41,6 +42,7 @@ impl<R: Read> Decoder<R> {
             metadata,
             samples: Vec::with_capacity(info.frame_samples() * info.format.channels),
             scratch: frame::Scratch::default(),
+            index: crate::seek::Index::default(),
             position: 0,
             offset: 0,
             state: State::Ready,
@@ -104,6 +106,9 @@ impl<R: Read> Decoder<R> {
                 return Err(crate::Error::Md5Mismatch);
             }
         }
+        if self.metadata.table.is_none() {
+            self.index.record(index, self.offset);
+        }
         self.offset += bytes;
         self.position = end;
         self.state = if h.last { State::End } else { State::Ready };
@@ -143,20 +148,27 @@ impl<R: Read + Seek> Decoder<R> {
         // A boundary may be EOF even when the stream did not declare its length.
         let possible_end = self.info.total_samples.is_none_or(|n| n == sample);
         let index = sample.saturating_sub(u64::from(possible_end)) / size;
-        let result = crate::seek::locate(&mut self.input, self.info, &self.metadata, start, index)
-            .and_then(|offset| {
-                self.input.seek(SeekFrom::Start(offset))?;
-                let h = FrameHeader::read(&mut self.input, self.info)?;
-                if h.index != index as u32 & INDEX_MASK {
-                    return Err(InvalidData("unexpected frame number"));
-                }
-                let end = index * size + h.len as u64;
-                if sample > end {
-                    return Err(InvalidInput("sample position past end"));
-                }
-                self.input.seek_relative(-(h.bytes as i64))?;
-                Ok((offset, end))
-            });
+        let result = crate::seek::locate(
+            &mut self.input,
+            self.info,
+            &self.metadata,
+            &mut self.index,
+            start,
+            index,
+        )
+        .and_then(|offset| {
+            self.input.seek(SeekFrom::Start(offset))?;
+            let h = FrameHeader::read(&mut self.input, self.info)?;
+            if h.index != index as u32 & INDEX_MASK {
+                return Err(InvalidData("unexpected frame number"));
+            }
+            let end = index * size + h.len as u64;
+            if sample > end {
+                return Err(InvalidInput("sample position past end"));
+            }
+            self.input.seek_relative(-(h.bytes as i64))?;
+            Ok((offset, end))
+        });
         let (offset, end) = match result {
             Ok(found) => found,
             Err(e) => {
