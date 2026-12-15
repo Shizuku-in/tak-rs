@@ -5,7 +5,7 @@ use crate::{
     Result, StreamInfo,
 };
 
-/// A single-file CUE track from INDEX 01 up to the next INDEX 01.
+/// A single-file CUE track from `INDEX 01` up to the next `INDEX 01`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CueTrack {
     /// Track number as declared by the sheet.
@@ -28,7 +28,36 @@ fn position(time: &str, rate: u32) -> Option<u64> {
     Some(ticks.checked_mul(u64::from(rate))? / 75)
 }
 
-/// Parse the audio tracks of a single-file cue sheet. FILE names are never opened.
+/// Convert a single-file CUE sheet into sample ranges per channel.
+///
+/// Each track runs from its `INDEX 01` to the next track's `INDEX 01`. Times use 75 frames per second and round down to whole samples. The last track ends at [`StreamInfo::total_samples`], which can be unknown. Paths in `FILE` lines are never opened.
+///
+/// # Examples
+///
+/// Pass a UTF-8 sheet directly or read the `CUESHEET` field with [`ApeTag::text`](crate::ApeTag::text).
+///
+/// ```
+/// use std::io::Cursor;
+/// use tak::{Audio, Decoder, cue_tracks};
+///
+/// let audio = Audio { rate: 44_100, channels: 1, bits: 16, samples: (0..1176).collect() };
+/// let mut decoder = Decoder::new(Cursor::new(tak::encode(&audio)?))?;
+/// let sheet = "
+///     TRACK 01 AUDIO
+///       INDEX 01 00:00:00
+///     TRACK 02 AUDIO
+///       INDEX 01 00:00:01
+/// ";
+/// let tracks = cue_tracks(sheet, decoder.info())?;
+/// assert_eq!(tracks[0].end, Some(588));
+/// decoder.seek(tracks[1].start)?;
+/// assert_eq!(decoder.next_frame()?.unwrap()[0], 588);
+/// # Ok::<(), tak::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Unsupported`] for multiple files or non-audio tracks. Returns [`InvalidData`] for missing, unordered or out-of-range track numbers or start positions.
 pub fn cue_tracks(sheet: &str, info: StreamInfo) -> Result<Vec<CueTrack>> {
     let mut tracks: Vec<CueTrack> = Vec::new();
     let mut pending = None;

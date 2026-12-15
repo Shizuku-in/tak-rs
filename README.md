@@ -1,35 +1,46 @@
 # tak-rs
 
-TAK lossless audio codec in safe Rust with no dependencies. Encodes and decodes TAK 1.x and 2.x for 8, 16 and 24-bit PCM.
+TAK lossless audio codec. Supports 8-, 16-, and 24-bit PCM.
 
-## Usage
+| Encoder | Channels | Sample rate |
+| --- | --- | --- |
+| TAK 2.x (default) | 1–6 | 8–192 kHz |
+| TAK 1.x (`--legacy`) | 1–2 | 8–96 kHz |
+
+## Quick start
+
+Build with Rust 1.94 or later.
 
 ```sh
 cargo build --release
 target/release/tak encode input.wav -o output.tak
-target/release/tak info output.tak
 target/release/tak verify output.tak
 target/release/tak decode output.tak -o restored.wav
-target/release/tak decode --start 44100 --samples 22050 output.tak -o clip.wav
 ```
 
-The default TAK 2.x encoder supports up to six channels at 8–192 kHz. Use `encode --legacy` for TAK 1.x mono or stereo at 8–96 kHz. Legacy files preserve speaker assignments only in the original WAV header.
+`verify` checks frame CRCs and the audio MD5 when present. Run `target/release/tak --help` for all commands.
 
-Use `--fast` for speed or `--high` for compression. Add `--threads 4` to encode four frames in parallel. The default is one thread.
+## Common options
 
-Full decodes check frame CRCs and any stored audio MD5. File encoding preserves up to 1 MiB of WAV metadata unless you pass `--no-wave`. Clips count samples per channel from zero and use a new WAV header.
+| Option | Effect |
+| --- | --- |
+| `encode --fast` or `--high` | Favor speed or smaller files. |
+| `encode --threads N` | Encode up to N frames in parallel. |
+| `--no-wave` | Discard the original WAV metadata. |
+| `encode --cue album.cue` | Embed a single-file UTF-8 cue sheet. |
+| `decode --track 2` | Extract track 2 from the cue sheet. |
+| `decode --start 44100 --samples 22050` | Extract audio from 1.0 to 1.5 s at 44.1 kHz. Both values count samples per channel. |
+| `decode --recover` | Scan a seekable file for intact headers and replace missing audio with silence. |
 
-`decode --recover` can rebuild stream information from intact frame headers in a seekable file. It replaces missing audio with silence, reports the affected sample ranges and skips MD5 verification if samples were lost.
+Use `-` for stdin or stdout. Encoding to stdout requires a known length and omits the MD5 and legacy seek table. For piped WAV with an unknown length, use `encode --ignore-size - -o output.tak`.
 
-Use `encode --cue album.cue` to embed a single-file UTF-8 cue sheet. `tak tags album.tak` lists APEv2 fields, `tak cue album.tak` prints the sheet and `tak decode --track 2 album.tak -o track.wav` extracts a track between consecutive `INDEX 01` positions.
+## Rust API
 
-Use `-` for stdin or stdout. Encoding to stdout requires a known length and omits the MD5 and legacy seek table. Use `encode --ignore-size - -o output.tak` for piped WAV with a placeholder length.
-
-Use `Decoder` and `Encoder` for streaming or `decode` and `encode` for complete buffers. `Decoder::read_samples` fills an interleaved PCM buffer and `next_frame` borrows a frame. Run `cargo doc --open` for the Rust API.
+Use `tak::Encoder` and `tak::Decoder` for streaming, or `tak::encode` and `tak::decode` for complete buffers. Run `cargo doc --open` for examples.
 
 ## Tests
 
-Run `cargo test` for regression tests. To compare both directions with TAKC 2.3.3, omit `TAKC_RUNNER` when running natively.
+Run `cargo test` for the standard suite. For the optional TAKC 2.3.3 interoperability test, omit `TAKC_RUNNER` when running natively.
 
 ```sh
 TAKC=/path/to/Takc.exe TAKC_RUNNER=wine cargo test --release --test interop -- --ignored

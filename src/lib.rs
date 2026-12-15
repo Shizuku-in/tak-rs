@@ -1,26 +1,47 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Lossless TAK audio. Use [Encoder] and [Decoder] to stream PCM, or [encode]
-//! and [decode] for complete buffers. Positions are per channel. PCM buffers
-//! contain interleaved values for all channels.
+//! Encode and decode lossless TAK audio.
+//!
+//! Use [`encode`] and [`decode`] for recordings that fit in memory. Use [`Encoder`] and [`Decoder`] to stream larger files or work with metadata.
+//!
+//! # In-memory round trip
 //!
 //! ```
-//! use std::io::Cursor;
-//! use tak::{Decoder, Encoder, Format};
+//! use tak::{Audio, decode, encode};
 //!
-//! let format = Format { rate: 44100, channels: 2, bits: 16 };
-//! let mut encoder = Encoder::new(Cursor::new(Vec::new()), format)?;
-//! encoder.write_samples(&[10, -10, 20, -20])?;
-//! let bytes = encoder.finish()?.into_inner();
-//!
-//! let mut decoder = Decoder::new(Cursor::new(bytes))?;
-//! let mut pair = [0; 2];
-//! assert_eq!(decoder.read_samples(&mut pair)?, 2);
-//! assert_eq!(pair, [10, -10]);
-//! assert_eq!(decoder.next_frame()?.unwrap(), [20, -20]);
-//! assert!(decoder.next_frame()?.is_none());
+//! let audio = Audio {
+//!     rate: 44_100,
+//!     channels: 2,
+//!     bits: 16,
+//!     samples: vec![10, -10, 20, -20],
+//! };
+//! let bytes = encode(&audio)?;
+//! assert_eq!(decode(&bytes)?, audio);
 //! # Ok::<(), tak::Error>(())
 //! ```
+//!
+//! # PCM and positions
+//!
+//! Samples are signed, unscaled `i32` values at 8, 16 or 24 bits. Stereo buffers alternate left and right. The four values above represent **two samples per channel**.
+//!
+//! [`Decoder::seek`] and [`StreamInfo::total_samples`] count samples per channel. [`Decoder::read_samples`] returns the number of interleaved values written.
+//!
+//! # Encoding formats
+//!
+//! | Format | Codec ID | Channels | Sample rate |
+//! | --- | --- | --- | --- |
+//! | TAK 2.x (default) | 2 | 1–2 | 8–192 kHz |
+//! | TAK 2.x multichannel | 4 | 3–6 | 8–192 kHz |
+//! | [TAK 1.x](EncoderConfig::legacy) | 0 | 1–2 | 8–96 kHz |
+//!
+//! # Guides
+//!
+//! - [Configure compression and parallel encoding](EncoderConfig)
+//! - [Stream audio without seeking](Encoder::streaming)
+//! - [Convert a WAV channel mask](PcmLayout::from_mask)
+//! - [Read a clip at an exact sample position](Decoder::seek)
+//! - [Recover damaged audio](Decoder::new_recovering)
+//! - [Write `APEv2` tags](ApeTag) and [locate CUE tracks](cue_tracks)
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -50,7 +71,9 @@ use std::io::Cursor;
 
 const MAX_CHANNELS: usize = 6;
 
-/// Integer PCM format. All samples in the Rust API are signed and unscaled.
+/// Integer PCM format shared by all channels.
+///
+/// Supply signed values in the range `-128..=127` for 8-bit PCM, `-32768..=32767` for 16-bit PCM or `-8388608..=8388607` for 24-bit PCM. Convert unsigned 8-bit WAV bytes with `i32::from(byte) - 128`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
     /// Samples per second per channel.
@@ -62,7 +85,13 @@ pub struct Format {
 }
 
 impl Format {
-    /// Check the PCM representation. Encoding additionally requires 8–192 kHz.
+    /// Check whether the decoder can represent this PCM format.
+    ///
+    /// Older files can use rates outside the [encoder's limits](crate#encoding-formats).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] for rates outside 6,000–262,144 Hz, channel counts outside 1–6 or bit depths other than 8, 16 or 24.
     pub fn validate(self) -> Result<()> {
         if !(6000..=262144).contains(&self.rate) {
             return Err(Error::Unsupported("unsupported sample rate"));
@@ -105,14 +134,26 @@ impl Audio {
     }
 }
 
-/// Encode a nonempty PCM buffer as a standalone TAK file.
+/// Encode a complete [`Audio`] buffer as a TAK 2.x file with an audio MD5.
+///
+/// Uses [`Compression::Balanced`] on one thread. For other settings, pass an [`EncoderConfig`] to [`Encoder::new`].
+///
+/// # Errors
+///
+/// Returns [`Error::Unsupported`] for unsupported formats or [`Error::InvalidInput`] for empty, out-of-range or incomplete interleaved PCM, or a recording longer than `2^35 - 1` samples per channel.
 pub fn encode(audio: &Audio) -> Result<Vec<u8>> {
     let mut encoder = Encoder::new(Cursor::new(Vec::new()), audio.format())?;
     encoder.write_samples(&audio.samples)?;
     Ok(encoder.finish()?.into_inner())
 }
 
-/// Decode a standalone TAK file, checking stream and frame integrity.
+/// Decode a complete TAK file into memory, checking frame CRCs and any stored audio MD5.
+///
+/// [`Audio`] contains the PCM and its format. Use [`Decoder`] to access the original WAV metadata, speaker layout or trailing tags.
+///
+/// # Errors
+///
+/// Returns the first header, frame or checksum error. Truncated input can produce [`Error::Io`] with [`std::io::ErrorKind::UnexpectedEof`].
 pub fn decode(data: &[u8]) -> Result<Audio> {
     let mut decoder = Decoder::new(data)?;
     let Format {

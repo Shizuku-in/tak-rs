@@ -13,7 +13,7 @@ use std::{
     ops::Range,
 };
 
-/// A checked frame or a gap found by [Decoder::next_frame_or_gap].
+/// A checked frame or a gap found by [`Decoder::next_frame_or_gap`].
 #[derive(Debug)]
 pub enum Frame<'a> {
     /// Interleaved, signed PCM.
@@ -34,6 +34,10 @@ enum State {
 }
 
 /// A streaming decoder with a reusable, interleaved PCM buffer.
+///
+/// [`new`](Self::new) accepts any [`Read`] source. Borrow audio with [`next_frame`](Self::next_frame) or fill a caller-owned buffer with [`read_samples`](Self::read_samples). [Seeking](Self::seek), [tag access](Self::read_tags) and [recovery](Self::new_recovering) also require [`Seek`].
+///
+/// Reading through the final frame verifies the audio MD5 when available. Stopping early checks only the frames read so far.
 pub struct Decoder<R> {
     input: BufReader<R>,
     info: StreamInfo,
@@ -51,6 +55,10 @@ pub struct Decoder<R> {
 
 impl<R: Read> Decoder<R> {
     /// Read the TAK file header and check metadata CRCs.
+    ///
+    /// # Errors
+    ///
+    /// Fails on malformed or unsupported stream information, a bad metadata CRC or an input error. For a damaged file, try [`new_recovering`](Self::new_recovering).
     pub fn new(input: R) -> Result<Self> {
         let mut input = BufReader::new(input);
         let mut header = container::FileHeader::default();
@@ -79,20 +87,23 @@ impl<R: Read> Decoder<R> {
         self.info
     }
 
-    /// Header metadata. Use [Self::read_tags] for trailing APEv2 fields.
+    /// Header metadata. Use [`read_tags`](Self::read_tags) for trailing `APEv2` fields.
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
 
-    /// Current sample position per channel.
+    /// Zero-based position of the next sample per channel, excluding buffered but unread PCM.
     pub fn position(&self) -> u64 {
         self.position - self.unread as u64
     }
 
     /// Fill a buffer of interleaved PCM, spanning frame boundaries as needed.
-    /// The buffer must hold a whole number of channel groups. Returns the number
-    /// of `i32` values copied, which can be shorter at EOF. If a frame fails,
-    /// [position](Self::position) counts only the successfully copied audio.
+    ///
+    /// Returns the number of `i32` values copied. At EOF or with an empty buffer, returns `Ok(0)`. A short read leaves the rest of the buffer unchanged. See [`seek`](Self::seek) for an example.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`] without consuming audio if the buffer length is not a multiple of the channel count. A [frame error](Self::next_frame) can leave a partial result. [`position`](Self::position) counts only the successfully copied audio.
     pub fn read_samples(&mut self, out: &mut [i32]) -> Result<usize> {
         let channels = self.info.format.channels;
         if !out.len().is_multiple_of(channels) {
@@ -112,9 +123,13 @@ impl<R: Read> Decoder<R> {
         Ok(written)
     }
 
-    /// Return one checked frame of interleaved, signed PCM. An error or the
-    /// final frame ends iteration. Trailing tags are left in the reader.
-    /// After a partial [read_samples](Self::read_samples), returns the unread suffix.
+    /// Borrow the next checked frame of interleaved, signed PCM.
+    ///
+    /// After [`seek`](Self::seek) or a partial [`read_samples`](Self::read_samples), the slice starts at the first unread sample. Returns `Ok(None)` after the last frame and leaves trailing tags in the reader.
+    ///
+    /// # Errors
+    ///
+    /// A read, format or checksum error ends iteration. The final frame can return [`Error::Md5Mismatch`] even if all frame CRCs pass. To recover gaps, use [`next_frame_or_gap`](Self::next_frame_or_gap) from the start.
     pub fn next_frame(&mut self) -> Result<Option<&[i32]>> {
         Ok(self.read_frame(true)?.map(|i| &self.samples[i..]))
     }
@@ -176,17 +191,48 @@ impl<R: Read> Decoder<R> {
         Ok(Some(skip * self.info.format.channels))
     }
 
-    /// Recover the input, including any bytes buffered beyond the last decoded
-    /// frame. Any unread PCM within that frame is discarded.
+    /// Return the reader with any bytes buffered beyond the last decoded frame. Unread PCM within that frame is discarded.
     pub fn into_inner(self) -> BufReader<R> {
         self.input
     }
 }
 
 impl<R: Read + Seek> Decoder<R> {
-    /// Open a file even if the metadata is damaged. On recovery the second
-    /// value is the original error. Only CRC-checked headers are used.
-    /// Read with [Self::next_frame_or_gap] to account for missing audio.
+    /// Open a seekable stream, falling back to checked frame headers if the file header is damaged.
+    ///
+    /// The second value is `None` for a valid header or the original error after recovery. Recovery discards the embedded WAV metadata and seek offsets. It may scan the entire input to determine the length.
+    ///
+    /// # Examples
+    ///
+    /// Report missing samples separately from the PCM that survived.
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use tak::{Audio, Decoder, Frame};
+    ///
+    /// let audio = Audio { rate: 44_100, channels: 1, bits: 16, samples: vec![7; 4100] };
+    /// let mut bytes = tak::encode(&audio)?;
+    /// bytes[0] ^= 1; // Damage the file signature.
+    /// bytes.pop();   // Truncate the final frame.
+    ///
+    /// let (mut decoder, warning) = Decoder::new_recovering(Cursor::new(bytes))?;
+    /// assert!(warning.is_some());
+    /// let mut decoded = 0;
+    /// let mut gaps = Vec::new();
+    /// while let Some(frame) = decoder.next_frame_or_gap()? {
+    ///     match frame {
+    ///         Frame::Samples(pcm) => decoded += pcm.len(),
+    ///         Frame::Gap { samples, .. } => gaps.push(samples),
+    ///     }
+    /// }
+    /// assert_eq!(decoded, decoder.info().frame_samples());
+    /// assert_eq!(gaps, [decoded as u64..4100]);
+    /// # Ok::<(), tak::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the original error if no usable frame header is found. Propagates I/O errors while searching.
     pub fn new_recovering(input: R) -> Result<(Self, Option<Error>)> {
         let mut input = BufReader::new(input);
         let start = input.stream_position()?;
@@ -210,9 +256,12 @@ impl<R: Read + Seek> Decoder<R> {
     }
 
     /// Recover from frame damage by scanning for the next checked frame header.
-    /// Gaps advance the position without inventing PCM. Missing audio disables
-    /// whole-stream MD5 verification. An MD5 error alone cannot be localized.
-    /// A damaged tail requires a declared sample count.
+    ///
+    /// [`Frame::Gap`] advances the position without inserting silence. Lost samples disable MD5 verification. An empty gap reports skipped bytes with no lost samples. See [`new_recovering`](Self::new_recovering) for an example.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a damaged tail of unknown length, an I/O failure or an [MD5 mismatch](Error::Md5Mismatch) that cannot be localized.
     pub fn next_frame_or_gap(&mut self) -> Result<Option<Frame<'_>>> {
         let start = self.input.stream_position()?;
         let error = match self.read_frame(false) {
@@ -275,14 +324,46 @@ impl<R: Read + Seek> Decoder<R> {
         Ok(None)
     }
 
-    /// Read trailing APEv2 metadata without changing the current audio position.
+    /// Read trailing [`APEv2` metadata](crate::ApeTag) without changing the current audio position.
+    ///
+    /// Returns `Ok(None)` when no tag is present. See [`cue_tracks`](crate::cue_tracks) for track selection.
+    ///
+    /// # Errors
+    ///
+    /// Propagates tag parsing and I/O errors from [`ApeTag::read`](crate::ApeTag::read).
     pub fn read_tags(&mut self) -> Result<Option<crate::ApeTag>> {
         crate::ApeTag::read(&mut self.input)
     }
 
-    /// Seek to an exact sample per channel. The next frame starts at that
-    /// sample. Seeking to zero restarts MD5 verification. Other seeks check
-    /// frame CRCs only, since some of the audio may have been skipped.
+    /// Seek to a zero-based sample position per channel. Seeking to the stream length selects EOF.
+    ///
+    /// Seeking to zero restarts MD5 verification. Moving within unread, already checked PCM preserves verification. Other seeks check frame CRCs only.
+    ///
+    /// # Examples
+    ///
+    /// Read two stereo pairs starting at the second sample per channel.
+    ///
+    /// ```
+    /// use std::io::Cursor;
+    /// use tak::{Audio, Decoder};
+    ///
+    /// let audio = Audio {
+    ///     rate: 44_100, channels: 2, bits: 16,
+    ///     samples: vec![10, -10, 20, -20, 30, -30, 40, -40],
+    /// };
+    /// let mut decoder = Decoder::new(Cursor::new(tak::encode(&audio)?))?;
+    /// decoder.seek(1)?;
+    /// let mut clip = [0; 4];
+    /// assert_eq!(decoder.read_samples(&mut clip)?, 4);
+    /// assert_eq!(clip, [20, -20, 30, -30]);
+    /// assert_eq!(decoder.position(), 3);
+    /// assert_eq!(decoder.next_frame()?.unwrap(), [40, -40]);
+    /// # Ok::<(), tak::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails if the position is past EOF, a previous frame read failed, the target frame cannot be located or the underlying reader returns an error.
     pub fn seek(&mut self, sample: u64) -> Result<()> {
         if matches!(self.state, State::Failed) {
             return Err(InvalidInput("decoder has failed"));

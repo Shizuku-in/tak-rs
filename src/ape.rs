@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! APEv2 tags stored after the last TAK frame.
+//! `APEv2` tags stored after the last TAK frame.
 
 use crate::{
     Error::{InvalidData, InvalidInput, Unsupported},
@@ -14,7 +14,32 @@ const HAS_HEADER: u32 = 1 << 31;
 const IS_HEADER: u32 = 1 << 29;
 const MAX_ITEMS: usize = 100;
 
-/// A trailing APEv2 tag containing up to 100 items.
+/// A trailing `APEv2` tag containing up to 100 items.
+///
+/// Append a tag to the bytes returned by [`encode`](crate::encode) or the writer returned by [`Encoder::finish`](crate::Encoder::finish). A [`Decoder`](crate::Decoder) can read it before decoding audio.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Cursor;
+/// use tak::{ApeItem, ApeTag, ApeValue, Audio, Decoder};
+///
+/// let audio = Audio { rate: 48_000, channels: 1, bits: 16, samples: vec![1, 2, 3] };
+/// let mut bytes = tak::encode(&audio)?;
+/// let mut tag = ApeTag::default();
+/// tag.items.push(ApeItem {
+///     key: "Title".into(),
+///     value: ApeValue::Text("Prelude".into()),
+///     read_only: false,
+/// });
+/// tag.write(&mut bytes)?;
+///
+/// let mut decoder = Decoder::new(Cursor::new(bytes))?;
+/// let saved = decoder.read_tags()?.unwrap();
+/// assert_eq!(saved.text("title"), Some("Prelude"));
+/// assert_eq!(decoder.position(), 0);
+/// # Ok::<(), tak::Error>(())
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApeTag {
     /// Fields in file order. Keys are unique ignoring ASCII case.
@@ -23,7 +48,7 @@ pub struct ApeTag {
     pub read_only: bool,
 }
 
-/// One named APEv2 field.
+/// One named `APEv2` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApeItem {
     /// 2 to 255 printable ASCII characters, excluding `=`.
@@ -34,7 +59,7 @@ pub struct ApeItem {
     pub read_only: bool,
 }
 
-/// Contents of an APEv2 field.
+/// Contents of an `APEv2` field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApeValue {
     /// Multiple text values are separated by NUL bytes.
@@ -74,6 +99,12 @@ impl ApeTag {
     }
 
     /// Read a trailing tag, leaving the input at its original position.
+    ///
+    /// Looks for a footer at EOF or immediately before an `ID3v1` tag. Returns `Ok(None)` if neither location contains an APE footer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unsupported`] for another APE version, [`InvalidData`] for a malformed tag or [`Io`](crate::Error::Io) on a read or seek failure.
     pub fn read(input: &mut (impl Read + Seek)) -> Result<Option<Self>> {
         let position = input.stream_position()?;
         let result = Self::read_footer(input);
@@ -178,6 +209,10 @@ impl ApeTag {
     }
 
     /// Write a header, all items and a footer at the current position.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`] for invalid or duplicate keys, more than 100 items or a tag exceeding [`Self::MAX_SIZE`]. Propagates write failures.
     pub fn write(&self, out: &mut impl Write) -> Result<()> {
         if self.items.len() > MAX_ITEMS {
             return Err(InvalidInput("too many APEv2 items"));

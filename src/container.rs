@@ -11,18 +11,32 @@ use std::io::{self, BufReader, Read};
 pub(crate) const MAX_SAMPLES: u64 = (1 << 35) - 1;
 pub(crate) const INDEX_MASK: u32 = (1 << 21) - 1;
 
-/// Extended PCM information. Speaker IDs are one-based WAV mask bit positions
-/// in channel order. Zero denotes an unspecified or unused channel.
+/// Significant bits and speaker assignments for interleaved PCM.
+///
+/// Speaker IDs are one-based WAV mask bit positions in channel order. Zero denotes an unspecified or unused channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcmLayout {
-    /// Significant bits within the PCM storage width.
+    /// Significant bits within the PCM storage width. Encoding requires `1..=format.bits`.
     pub valid_bits: u32,
-    /// Speaker IDs in interleaving order.
+    /// Speaker IDs in interleaving order. Use IDs up to 63 and zero-fill unused slots.
     pub speakers: [u8; MAX_CHANNELS],
 }
 
 impl PcmLayout {
     /// Convert a WAV channel mask to ascending speaker IDs.
+    ///
+    /// ```
+    /// use tak::PcmLayout;
+    ///
+    /// let layout = PcmLayout::from_mask(24, 0x60f)?;
+    /// assert_eq!(layout.speakers, [1, 2, 3, 4, 10, 11]);
+    /// assert_eq!(layout.channel_mask(), Some(0x60f));
+    /// # Ok::<(), tak::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`] if the mask names more than six speakers. [`Encoder`](crate::Encoder) checks the layout against the actual PCM format.
     pub fn from_mask(valid_bits: u32, mut mask: u32) -> Result<Self> {
         if mask.count_ones() > MAX_CHANNELS as u32 {
             return Err(InvalidInput("too many speakers"));
@@ -125,7 +139,7 @@ impl StreamInfo {
         })
     }
 
-    /// Samples per channel in a full frame.
+    /// Samples per channel in a full frame. The final frame may be shorter.
     pub fn frame_samples(self) -> usize {
         match self.size {
             0..=3 => self.format.rate as usize * [3, 4, 6, 8][self.size as usize] / 32,
@@ -213,6 +227,8 @@ impl StreamInfo {
 }
 
 /// Bytes surrounding the PCM data in the original WAV file.
+///
+/// [`EncoderConfig::wave`](crate::EncoderConfig::wave) stores these bytes verbatim. The caller is responsible for matching the WAV header to the encoded PCM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveMetadata {
     /// All bytes before the first PCM sample.
@@ -259,6 +275,8 @@ impl WaveMetadata {
 }
 
 /// Optional data stored before the first audio frame.
+///
+/// For trailing `APEv2` fields, use [`Decoder::read_tags`](crate::Decoder::read_tags).
 #[derive(Debug, Default)]
 pub struct Metadata {
     /// Original encoder version as major, minor, patch.

@@ -15,14 +15,39 @@ use std::io::{self, Seek, SeekFrom, Write};
 pub enum Compression {
     /// Short predictors and one subframe per channel.
     Fast,
-    /// Adaptive prediction and optional subframe splitting.
+    /// Adaptive prediction and optional subframe splitting. This is the default.
     #[default]
     Balanced,
     /// Search additional channel transforms, longer filters and more splits.
     High,
 }
 
-/// Optional settings for [Encoder]. A [Format] alone selects the defaults.
+/// Compression, threading and metadata settings for [`Encoder`].
+///
+/// Passing a [`Format`] selects TAK 2.x, [`Compression::Balanced`], one thread and no extra metadata.
+///
+/// # Parallel encoding
+///
+/// Workers compress independent frames. The encoder writes them in the original order.
+///
+/// ```
+/// use std::io::Cursor;
+/// use tak::{Compression, Encoder, EncoderConfig, Format};
+///
+/// let format = Format { rate: 48_000, channels: 1, bits: 16 };
+/// let mut config = EncoderConfig::from(format);
+/// config.compression = Compression::High;
+/// config.threads = 2;
+///
+/// let pcm: Vec<i32> = (0..12_000).collect();
+/// let mut encoder = Encoder::with_sample_count(Cursor::new(Vec::new()), config, 12_000)?;
+/// for chunk in pcm.chunks(1024) {
+///     encoder.write_samples(chunk)?;
+/// }
+/// let bytes = encoder.finish()?.into_inner();
+/// assert_eq!(tak::decode(&bytes)?.samples, pcm);
+/// # Ok::<(), tak::Error>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     /// Format of the interleaved input samples.
@@ -31,11 +56,11 @@ pub struct EncoderConfig {
     pub compression: Compression,
     /// Write TAK 1.x codec 0 for mono or stereo at 8–96 kHz. Defaults to TAK 2.x.
     pub legacy: bool,
-    /// Frames to compress concurrently. The default of 1 uses only the calling thread.
+    /// Frames to compress concurrently, from 1 to 255. A value of 1 uses only the calling thread.
     pub threads: u8,
-    /// Significant bits and speaker assignments for TAK 2.x.
+    /// Significant bits and speaker assignments for TAK 2.x. Leave this as `None` for [legacy](Self::legacy) encoding.
     pub layout: Option<PcmLayout>,
-    /// Original WAV bytes to store alongside the audio.
+    /// Original WAV header and trailer, up to [1 MiB](WaveMetadata::MAX_SIZE) combined.
     pub wave: Option<WaveMetadata>,
 }
 
@@ -145,7 +170,17 @@ fn thinning_a_legacy_index_keeps_offsets_aligned_and_header_size_fixed() {
     assert_eq!(index.table.offsets, [32 * 32, 64 * 64, 96 * 96]);
 }
 
-/// Incremental TAK encoder. Call [finish](Self::finish) to write the last frame.
+/// Incremental TAK encoder for interleaved PCM.
+///
+/// | Constructor | Output | Samples per channel |
+/// | --- | --- | --- |
+/// | [`Encoder::new`] | `Write + Seek` | Counted as you write |
+/// | [`Encoder::with_sample_count`] | `Write + Seek` | Known in advance |
+/// | [`Encoder::streaming`] | `Write` | Known in advance |
+///
+/// Feed [`write_samples`](Self::write_samples) as often as needed, then call [`finish`](Self::finish). Dropping the encoder leaves the final frame unwritten.
+///
+/// All constructors accept a [`Format`] or [`EncoderConfig`]. The stream must contain between 1 and `2^35 - 1` samples per channel.
 #[must_use = "call finish to complete the stream"]
 pub struct Encoder<W> {
     output: W,
@@ -162,14 +197,24 @@ pub struct Encoder<W> {
 }
 
 impl<W: Write + Seek> Encoder<W> {
-    /// Start a file at the current position. Finishing fills in the sample
-    /// count, last-frame locator and audio MD5. Legacy files reserve 600 seek points.
+    /// Start a file at the current position without specifying its length.
+    ///
+    /// [`finish`](Self::finish) fills in the sample count, last-frame locator and audio MD5. Legacy files reserve space for 600 seek points.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unsupported`](crate::Error::Unsupported) for an incompatible format or legacy layout, [`InvalidInput`] for invalid settings, or [`Io`](crate::Error::Io) if the output position or header write fails.
     pub fn new(output: W, config: impl Into<EncoderConfig>) -> Result<Self> {
         Self::file(output, config.into(), None)
     }
 
-    /// Start a file with a known length per channel. This lets the legacy
-    /// encoder reserve exactly enough space for the seek table.
+    /// Start a seekable file with an exact sample count per channel.
+    ///
+    /// This reserves exactly enough space for the legacy seek table. For stereo, pass half the number of interleaved values.
+    ///
+    /// # Errors
+    ///
+    /// In addition to [`new`](Self::new) errors, returns [`InvalidInput`] if `total_samples` is zero or exceeds `2^35 - 1`.
     pub fn with_sample_count(
         output: W,
         config: impl Into<EncoderConfig>,
@@ -189,13 +234,41 @@ impl<W: Write + Seek> Encoder<W> {
 }
 
 impl<W: Write> Encoder<W> {
-    /// Stream information. Seekable encoders finalize the length in [finish](Self::finish).
+    /// Stream information. [`StreamInfo::total_samples`] is `None` when constructed with [`new`](Self::new).
     pub fn info(&self) -> StreamInfo {
         self.info
     }
 
-    /// Start a non-seekable stream with an exact sample count per channel.
-    /// The stream omits the seek table, last-frame locator and audio MD5.
+    /// Start a stream without seeking. Supply the exact sample count per channel.
+    ///
+    /// Frame CRCs are included. The stream omits the seek table, last-frame locator and audio MD5.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tak::{Decoder, Encoder, Format};
+    ///
+    /// let format = Format { rate: 44_100, channels: 2, bits: 16 };
+    /// let mut encoder = Encoder::streaming(Vec::new(), format, 2)?;
+    /// encoder.write_samples(&[10, -10])?;
+    /// encoder.write_samples(&[20, -20])?;
+    /// let bytes = encoder.finish()?;
+    ///
+    /// let mut decoder = Decoder::new(bytes.as_slice())?;
+    /// let mut peak = 0;
+    /// while let Some(frame) = decoder.next_frame()? {
+    ///     for sample in frame {
+    ///         peak = peak.max(sample.abs());
+    ///     }
+    /// }
+    /// assert_eq!(peak, 20);
+    /// assert_eq!(decoder.position(), 2);
+    /// # Ok::<(), tak::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unsupported format, invalid settings or a header write error. The count must be in the same range as [`with_sample_count`](Self::with_sample_count).
     pub fn streaming(
         output: W,
         config: impl Into<EncoderConfig>,
@@ -267,6 +340,10 @@ impl<W: Write> Encoder<W> {
     }
 
     /// Append interleaved signed PCM. Calls can split frames or channel groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`] before accepting any values if the slice exceeds the sample limit or contains an [out-of-range value](Format). After a worker or output failure, discard the encoder and its partial output.
     pub fn write_samples(&mut self, mut samples: &[i32]) -> Result<()> {
         if self.failed {
             return Err(InvalidInput("encoder has failed"));
@@ -342,6 +419,12 @@ impl<W: Write> Encoder<W> {
     }
 
     /// Finalize a nonempty stream, flush it and return the underlying writer.
+    ///
+    /// The writer is positioned after the final frame, ready for an optional [`APEv2` tag](crate::ApeTag::write).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`] for an empty stream, an incomplete channel group, a count mismatch or a previous encoder failure. Worker, seek, write and flush errors are propagated.
     pub fn finish(mut self) -> Result<W> {
         let channels = self.info.format.channels as u64;
         if self.failed {
