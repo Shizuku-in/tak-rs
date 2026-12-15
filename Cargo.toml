@@ -9,7 +9,7 @@ repository = "https://github.com/Shizuku-in/tak-rs"
 keywords = ["tak", "audio", "lossless", "codec", "pcm"]
 categories = ["multimedia::audio", "multimedia::encoding"]
 include = ["src/**", "tests/**", "README.md", "LICENSE", "Cargo.lock"]
-publish = false
+publish = ["crates-io"]
 
 [lib]
 name = "tak"
