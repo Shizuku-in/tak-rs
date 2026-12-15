@@ -7,6 +7,8 @@ TAK lossless audio codec. Supports 8-, 16-, and 24-bit PCM.
 | TAK 2.x (default) | 1–6 | 8–192 kHz |
 | TAK 1.x (`--legacy`) | 1–2 | 8–96 kHz |
 
+See the [unofficial TAK format draft](docs/format.md) for decoding rules and test vectors.
+
 ## Quick start
 
 Build with Rust 1.94 or later.

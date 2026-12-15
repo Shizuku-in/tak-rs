@@ -8,7 +8,7 @@ license = "MPL-2.0"
 repository = "https://github.com/Shizuku-in/tak-rs"
 keywords = ["tak", "audio", "lossless", "codec", "pcm"]
 categories = ["multimedia::audio", "multimedia::encoding"]
-include = ["src/**", "tests/**", "README.md", "LICENSE", "Cargo.lock"]
+include = ["src/**", "tests/**", "docs/format.md", "README.md", "LICENSE", "Cargo.lock"]
 publish = ["crates-io"]
 
 [lib]
