@@ -13,12 +13,12 @@ use std::{
 };
 use tak::{
     ApeItem, ApeTag, ApeValue, Compression, Decoder, Encoder, EncoderConfig, Error::InvalidInput,
-    Result, cue_tracks,
+    Frame, Result, cue_tracks,
 };
 
 const USAGE: &str =
     "Usage: tak encode [--fast|--high] [--threads N] [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
-       tak decode [--no-wave] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
+       tak decode [--no-wave] [--recover] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
        tak decode --track N [--cue FILE] INPUT.tak -o TRACK.wav
        tak info INPUT.tak
        tak verify INPUT.tak
@@ -27,6 +27,7 @@ const USAGE: &str =
 
 Use - for stdin or stdout. --no-wave discards the original WAV metadata.
 --ignore-size reads PCM until EOF and requires a seekable output file.
+--recover replaces damaged audio frames with silence and requires an input file.
 --start and --samples count samples per channel, starting at zero.";
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct Options {
     threads: Option<u8>,
     no_wave: bool,
     ignore_size: bool,
+    recover: bool,
     start: u64,
     samples: Option<u64>,
     cue: Option<OsString>,
@@ -70,6 +72,7 @@ fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
                 );
             }
             Some("--ignore-size") if cmd == "encode" => out.ignore_size = true,
+            Some("--recover") if cmd == "decode" => out.recover = true,
             Some("--start") if cmd == "decode" => out.start = number()?,
             Some("--samples") if cmd == "decode" => out.samples = Some(number()?),
             Some("--cue") => {
@@ -202,6 +205,9 @@ fn select_track(opt: &mut Options, info: tak::StreamInfo, tags: Option<ApeTag>) 
 
 fn decode(input: &OsStr, output: &OsStr, mut opt: Options) -> Result<()> {
     if input == "-" {
+        if opt.recover {
+            return Err(InvalidInput("--recover requires a seekable input file"));
+        }
         if opt.track.is_some() && opt.cue.is_none() {
             return Err(InvalidInput(
                 "track selection from stdin requires --cue FILE",
@@ -209,7 +215,7 @@ fn decode(input: &OsStr, output: &OsStr, mut opt: Options) -> Result<()> {
         }
         let decoder = Decoder::new(io::stdin().lock())?;
         select_track(&mut opt, decoder.info(), None)?;
-        decode_to(decoder, output, opt)
+        decode_to(decoder, output, opt, checked)
     } else {
         let mut decoder = Decoder::new(File::open(input)?)?;
         let tags = if opt.track.is_some() && opt.cue.is_none() {
@@ -218,15 +224,19 @@ fn decode(input: &OsStr, output: &OsStr, mut opt: Options) -> Result<()> {
             None
         };
         select_track(&mut opt, decoder.info(), tags)?;
-        decoder.seek(opt.start)?;
-        decode_to(decoder, output, opt)
+        if opt.recover {
+            decode_to(decoder, output, opt, Decoder::next_frame_or_gap)
+        } else {
+            decoder.seek(opt.start)?;
+            decode_to(decoder, output, opt, checked)
+        }
     }
 }
 
 fn tags(input: &OsStr, cue: bool) -> Result<()> {
     let tag = if input == "-" {
         let mut decoder = Decoder::new(io::stdin().lock())?;
-        while decoder.next_frame()?.is_some() {}
+        while checked(&mut decoder)?.is_some() {}
         let mut tail = Vec::new();
         decoder
             .into_inner()
@@ -257,18 +267,37 @@ fn tags(input: &OsStr, cue: bool) -> Result<()> {
     Ok(())
 }
 
-fn decode_to(decoder: Decoder<impl Read>, output: &OsStr, opt: Options) -> Result<()> {
+type NextFrame<R> = fn(&mut Decoder<R>) -> Result<Option<Frame<'_>>>;
+
+fn checked<R: Read>(decoder: &mut Decoder<R>) -> Result<Option<Frame<'_>>> {
+    let sample = decoder.position();
+    let index = sample / decoder.info().frame_samples() as u64;
+    let frame = decoder.next_frame().inspect_err(|error| {
+        if !matches!(error, tak::Error::Md5Mismatch) {
+            eprintln!("tak: stopped at frame {index}, sample {sample}");
+        }
+    })?;
+    Ok(frame.map(Frame::Samples))
+}
+
+fn decode_to<R: Read>(
+    decoder: Decoder<R>,
+    output: &OsStr,
+    opt: Options,
+    next: NextFrame<R>,
+) -> Result<()> {
     if output == "-" {
         wave::decode(
             decoder,
             &mut BufWriter::new(io::stdout().lock()),
             opt,
             false,
+            next,
         )?;
         Ok(())
     } else {
         create_output(output, |file| {
-            let patch = wave::decode(decoder, &mut BufWriter::new(&mut *file), opt, true)?;
+            let patch = wave::decode(decoder, &mut BufWriter::new(&mut *file), opt, true, next)?;
             if let Some(header) = patch {
                 file.rewind()?;
                 file.write_all(&header)?;
@@ -318,7 +347,7 @@ fn info(input: &OsStr) -> Result<()> {
 
 fn verify(input: &OsStr) -> Result<()> {
     let mut decoder = Decoder::new(open_input(input)?)?;
-    while decoder.next_frame()?.is_some() {}
+    while checked(&mut decoder)?.is_some() {}
     let checks = if decoder.metadata().md5.is_some() {
         "CRC and MD5"
     } else {

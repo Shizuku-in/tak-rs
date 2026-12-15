@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::io::{self, Cursor, Read, Write};
-use tak::{Decoder, Encoder, Error, Format};
+use tak::{Decoder, Encoder, Error, Format, Frame};
 
 const PCM: Format = Format {
     rate: 44100,
@@ -186,6 +186,46 @@ fn checks_audio_digest_even_when_all_block_crcs_are_valid() {
     let offset = bytes.windows(16).position(|w| w == md5).unwrap();
     bytes[offset..offset + 19].copy_from_slice(&other[offset..offset + 19]);
     assert!(matches!(tak::decode(&bytes), Err(Error::Md5Mismatch)));
+    let mut decoder = Decoder::new(Cursor::new(&bytes)).unwrap();
+    assert!(matches!(
+        decoder.next_frame_or_gap(),
+        Err(Error::Md5Mismatch)
+    ));
+}
+
+#[test]
+fn recover_frames_after_crc_damage_deletion_and_inserted_junk() {
+    let bytes = include_bytes!("data/stereo.tak");
+    let samples = tak::decode(bytes).unwrap().samples;
+    let starts: Vec<_> = bytes
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, w)| (w == [0xff, 0xa0]).then_some(i))
+        .collect();
+    let mut damaged = bytes.to_vec();
+    damaged[starts[1] - 1] ^= 1;
+    damaged.drain(starts[1]..starts[2]);
+    let mut decoder = Decoder::new(Cursor::new(damaged)).unwrap();
+    let Some(Frame::Gap {
+        samples: gap,
+        error: Error::CrcMismatch,
+    }) = decoder.next_frame_or_gap().unwrap()
+    else {
+        panic!("expected two missing frames");
+    };
+    assert_eq!(gap, 0..1024);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &samples[2048..]);
+
+    let mut inserted = bytes.to_vec();
+    inserted.splice(starts[1]..starts[1], [0xff, 0xa0, 0, 1, 2, 3, 4, 5]);
+    let mut decoder = Decoder::new(Cursor::new(inserted)).unwrap();
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &samples[..1024]);
+    let Some(Frame::Gap { samples: gap, .. }) = decoder.next_frame_or_gap().unwrap() else {
+        panic!("expected skipped junk");
+    };
+    assert_eq!(gap, 512..512);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &samples[1024..2048]);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &samples[2048..]);
 }
 
 #[test]

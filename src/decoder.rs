@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::{
-    Error::{InvalidData, InvalidInput},
+    Error::{self, InvalidData, InvalidInput},
     Metadata, Result, StreamInfo,
     bits::Reader,
     container::{self, FrameHeader, INDEX_MASK, MAX_SAMPLES},
     frame,
     md5::Md5,
 };
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::{
+    io::{self, BufReader, Read, Seek, SeekFrom},
+    ops::Range,
+};
+
+/// A checked frame or a gap found by [Decoder::next_frame_or_gap].
+#[derive(Debug)]
+pub enum Frame<'a> {
+    /// Interleaved, signed PCM.
+    Samples(&'a [i32]),
+    /// Missing samples per channel. An empty range indicates skipped junk bytes.
+    Gap { samples: Range<u64>, error: Error },
+}
 
 enum State {
     Ready,
@@ -65,6 +77,10 @@ impl<R: Read> Decoder<R> {
     /// Return one checked frame of interleaved, signed PCM. An error or the
     /// final frame ends iteration. Trailing tags are left in the reader.
     pub fn next_frame(&mut self) -> Result<Option<&[i32]>> {
+        Ok(self.read_frame(true)?.map(|i| &self.samples[i..]))
+    }
+
+    fn read_frame(&mut self, check_locator: bool) -> Result<Option<usize>> {
         if !matches!(self.state, State::Ready) {
             return Ok(None);
         }
@@ -77,7 +93,8 @@ impl<R: Read> Decoder<R> {
             return Err(InvalidData("unexpected frame number"));
         }
         let end = index * frame_size + h.len as u64;
-        if end > MAX_SAMPLES
+        if end <= self.position
+            || end > MAX_SAMPLES
             || self
                 .info
                 .total_samples
@@ -92,7 +109,8 @@ impl<R: Read> Decoder<R> {
         if !self.info.format.in_range(&self.samples) {
             return Err(InvalidData("decoded PCM out of range"));
         }
-        if h.last
+        if check_locator
+            && h.last
             && self
                 .metadata
                 .last
@@ -103,7 +121,7 @@ impl<R: Read> Decoder<R> {
         if let Some(md5) = &mut self.md5 {
             md5.update_pcm(&self.samples, self.info.format.bits);
             if h.last && self.md5.take().map(Md5::finish) != self.metadata.md5 {
-                return Err(crate::Error::Md5Mismatch);
+                return Err(Error::Md5Mismatch);
             }
         }
         if self.metadata.table.is_none() {
@@ -112,7 +130,7 @@ impl<R: Read> Decoder<R> {
         self.offset += bytes;
         self.position = end;
         self.state = if h.last { State::End } else { State::Ready };
-        Ok(Some(&self.samples[skip * self.info.format.channels..]))
+        Ok(Some(skip * self.info.format.channels))
     }
 
     /// Recover the input, including any bytes buffered beyond the last frame.
@@ -122,6 +140,72 @@ impl<R: Read> Decoder<R> {
 }
 
 impl<R: Read + Seek> Decoder<R> {
+    /// Recover from frame damage by scanning for the next checked frame header.
+    /// Gaps advance the position without inventing PCM. Missing audio disables
+    /// whole-stream MD5 verification. An MD5 error alone cannot be localized.
+    /// A damaged tail requires a declared sample count.
+    pub fn next_frame_or_gap(&mut self) -> Result<Option<Frame<'_>>> {
+        let start = self.input.stream_position()?;
+        let error = match self.read_frame(false) {
+            Ok(frame) => return Ok(frame.map(|i| Frame::Samples(&self.samples[i..]))),
+            Err(e @ (InvalidData(_) | Error::CrcMismatch | Error::Unsupported(_))) => e,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => e.into(),
+            Err(e) => return Err(e),
+        };
+        let before = self.position;
+        if let Some((offset, sample)) = self.resync(start)? {
+            self.input.seek(SeekFrom::Start(offset))?;
+            self.offset += offset - start;
+            self.position = sample;
+            self.state = State::Ready;
+        } else if let Some(total) = self.info.total_samples {
+            self.offset += self.input.stream_position()? - start;
+            self.position = total;
+            self.state = State::End;
+        } else {
+            return Err(error);
+        }
+        // Insertions or deletions invalidate the original byte offsets.
+        self.metadata.last = None;
+        self.metadata.table = None;
+        if before != self.position {
+            self.md5 = None;
+        }
+        Ok(Some(Frame::Gap {
+            samples: before..self.position,
+            error,
+        }))
+    }
+
+    fn resync(&mut self, start: u64) -> Result<Option<(u64, u64)>> {
+        let size = self.info.frame_samples() as u64;
+        let current = self.position / size;
+        // A failed payload may have consumed part of the next frame, or a
+        // missing frame may leave its successor exactly at the failed offset.
+        let mut from = self.input.seek(SeekFrom::Start(start))?;
+        while let Some((offset, h)) = crate::seek::scan(&mut self.input, self.info, from, u64::MAX)?
+        {
+            let delta = h.index.wrapping_sub(current as u32) & INDEX_MASK;
+            let sample = (current + u64::from(delta)) * size;
+            let end = sample + h.len as u64;
+            // Across a wrap, a repeated earlier header is not evidence of
+            // nearly 2^21 missing frames. Prefer the nearest frame number.
+            if (offset > start || delta != 0)
+                && delta <= INDEX_MASK / 2
+                && end > self.position
+                && end <= MAX_SAMPLES
+                && self
+                    .info
+                    .total_samples
+                    .is_none_or(|n| end <= n && h.last == (end == n))
+            {
+                return Ok(Some((offset, sample.max(self.position))));
+            }
+            from = offset + h.bytes;
+        }
+        Ok(None)
+    }
+
     /// Read trailing APEv2 metadata without changing the current audio position.
     pub fn read_tags(&mut self) -> Result<Option<crate::ApeTag>> {
         crate::ApeTag::read(&mut self.input)

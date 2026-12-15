@@ -79,13 +79,21 @@ fn wav_metadata_pipes_and_failed_outputs() {
     *broken.last_mut().unwrap() ^= 1;
     fs::write(dir.join("bad.tak"), broken).unwrap();
     let run = |args: &[&str]| tak().current_dir(&dir).args(args).output().unwrap();
-    assert!(!run(&["verify", "bad.tak"]).status.success());
+    let verified = run(&["verify", "bad.tak"]);
+    assert!(!verified.status.success());
+    assert!(String::from_utf8_lossy(&verified.stderr).contains("frame 0, sample 0"));
     assert!(
         !run(&["decode", "bad.tak", "-o", "bad.wav"])
             .status
             .success()
     );
     assert!(!dir.join("bad.wav").exists());
+    let recovered = run(&["decode", "--recover", "bad.tak", "-o", "-"]);
+    assert!(recovered.status.success());
+    let mut expected = *wav;
+    expected[44..47].fill(128);
+    assert_eq!(recovered.stdout, expected);
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("muted samples 0..3"));
     fs::write(dir.join("late.cue"), "TRACK 01 AUDIO\nINDEX 01 00:01:00\n").unwrap();
     let invalid = run(&[
         "encode",

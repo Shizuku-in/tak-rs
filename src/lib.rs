@@ -23,7 +23,7 @@ mod stereo;
 pub use ape::{ApeItem, ApeTag, ApeValue};
 pub use container::{Metadata, PcmLayout, StreamInfo, WaveMetadata};
 pub use cue::{CueTrack, cue_tracks};
-pub use decoder::Decoder;
+pub use decoder::{Decoder, Frame};
 pub use encoder::{Compression, Encoder, EncoderConfig};
 pub use error::{Error, Result};
 use std::io::Cursor;

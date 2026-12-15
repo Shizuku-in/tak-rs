@@ -23,7 +23,7 @@ impl Index {
 }
 
 // The reader starts at `from` and remains just after a matching header.
-fn scan(
+pub(crate) fn scan(
     input: &mut BufReader<impl Read + Seek>,
     info: StreamInfo,
     mut from: u64,

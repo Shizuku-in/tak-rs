@@ -17,6 +17,8 @@ Use `encode --fast` for speed or `encode --high` for compression. All three sett
 
 Full decodes check frame CRCs and any stored audio MD5. They restore up to 1 MiB of WAV metadata from files. Use `--no-wave` to discard it. Clips count samples per channel from zero and use a new WAV header.
 
+`decode --recover` scans a seekable file for the next valid frame header, replaces missing audio with silence and reports affected sample ranges. Missing audio disables whole-file MD5 verification.
+
 Use `encode --cue album.cue` to embed a single-file UTF-8 cue sheet. `tak tags album.tak` lists APEv2 fields, `tak cue album.tak` prints the sheet and `tak decode --track 2 album.tak -o track.wav` extracts a track between consecutive `INDEX 01` positions.
 
 Use `-` for stdin or stdout. Encoding to stdout requires a known length and omits the MD5. Use `encode --ignore-size - -o output.tak` for piped WAV with a placeholder length.

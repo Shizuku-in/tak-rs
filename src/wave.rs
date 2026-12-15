@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use tak::{
     Decoder, Encoder,
     Error::{InvalidData, InvalidInput, Unsupported},
-    Format, PcmLayout, Result, StreamInfo, WaveMetadata,
+    Format, Frame, PcmLayout, Result, StreamInfo, WaveMetadata,
 };
 
 const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
@@ -261,11 +261,12 @@ fn wave_header(info: StreamInfo, count: Option<u64>, force_rf64: bool) -> Vec<u8
     out
 }
 
-pub fn decode(
-    mut decoder: Decoder<impl Read>,
+pub fn decode<R: Read>(
+    mut decoder: Decoder<R>,
     out: &mut impl Write,
     opt: crate::Options,
     file: bool,
+    next: crate::NextFrame<R>,
 ) -> Result<Option<Vec<u8>>> {
     let info = decoder.info();
     let format = info.format;
@@ -306,13 +307,31 @@ pub fn decode(
     let mut skip = opt.start - decoder.position();
     let mut count = 0u64;
     while skip != 0 || length != Some(count) {
-        let Some(frame) = decoder.next_frame()? else {
+        let Some(frame) = next(&mut decoder)? else {
             break;
         };
-        let frames = (frame.len() / format.channels) as u64;
+        let frames = match &frame {
+            Frame::Samples(pcm) => (pcm.len() / format.channels) as u64,
+            Frame::Gap { samples, .. } => samples.end - samples.start,
+        };
         let drop = skip.min(frames);
         skip -= drop;
         let take = (frames - drop).min(length.unwrap_or(u64::MAX) - count);
+        count += take;
+        let frame = match frame {
+            Frame::Samples(pcm) => pcm,
+            Frame::Gap { samples, error } => {
+                let start = samples.start + drop;
+                if take != 0 {
+                    eprintln!("tak: muted samples {start}..{} ({error})", start + take);
+                    let silence = if width == 1 { 128 } else { 0 };
+                    io::copy(&mut io::repeat(silence).take(take * align(format)), out)?;
+                } else if samples.is_empty() && skip == 0 {
+                    eprintln!("tak: skipped damaged data at sample {start} ({error})");
+                }
+                continue;
+            }
+        };
         let range = drop as usize * format.channels..(drop + take) as usize * format.channels;
         bytes.clear();
         for &x in &frame[range] {
@@ -323,7 +342,6 @@ pub fn decode(
             }
         }
         out.write_all(&bytes)?;
-        count += take;
     }
     if skip > 0 || length.is_some_and(|n| count != n) {
         return Err(InvalidInput("sample range past end"));
