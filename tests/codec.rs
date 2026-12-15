@@ -20,6 +20,16 @@ fn legacy_stereo_with_unknown_frame_header_count() {
 }
 
 #[test]
+fn legacy_8_bit_partitions_use_wider_intervals() {
+    // At 44.1 kHz the first residual partition ends at 172 for 8-bit PCM.
+    // This wrapping ramp was also decoded with TAKC 2.3.3.
+    let audio = decode(include_bytes!("data/legacy8.tak")).unwrap();
+    assert_eq!((audio.rate, audio.bits, audio.channels), (44100, 8, 1));
+    let expected: Vec<_> = (5..262).map(|i| i32::from(i as i8)).collect();
+    assert_eq!(audio.samples, expected);
+}
+
+#[test]
 fn reference_stereo_with_short_final_frame() {
     let samples = (0..1037)
         .flat_map(|i| {

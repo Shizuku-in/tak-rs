@@ -2,7 +2,7 @@
 
 //! TAK 1.x (codec 0) uses different residual codes, filters and stereo modes.
 use crate::Error::InvalidData;
-use crate::{Result, StreamInfo, bits::Reader, frame::integrate};
+use crate::{Format, Result, StreamInfo, bits::Reader, frame::integrate};
 use std::io::Read;
 
 fn signed(r: &mut Reader<impl Read>, x: i32) -> Result<i32> {
@@ -140,37 +140,40 @@ fn boundary(i: usize, rate: usize, div: usize, align: usize) -> usize {
     (i * rate / div + align / 2) & !(align - 1)
 }
 
-fn residual(r: &mut Reader<impl Read>, values: &mut [i32], rate: usize) -> Result<()> {
+fn partitions(len: usize, format: Format) -> impl ExactSizeIterator<Item = std::ops::Range<usize>> {
+    let thresholds = if format.bits == 8 {
+        [16000, 32000, 48000]
+    } else {
+        [11025, 22050, 44100]
+    };
+    let div = 64 << thresholds.partition_point(|&t| t <= format.rate);
+    let position = move |i| boundary(i, format.rate as usize, div, 4);
+    let mut count = 1;
+    while count < 128 && position(count) + 4 <= len {
+        count += 1;
+    }
+    (0..count).map(move |i| {
+        let end = if i + 1 == count { len } else { position(i + 1) };
+        position(i)..end
+    })
+}
+
+fn residual(r: &mut Reader<impl Read>, values: &mut [i32], format: Format) -> Result<()> {
     if r.get(1)? == 0 {
         let mode = r.get(6)?;
         let bits = if mode == 0 { 0 } else { r.get(5)? };
         return segment(r, values, mode, bits, false);
     }
-    let div = match rate {
-        0..11025 => 64,
-        11025..22050 => 128,
-        22050..44100 => 256,
-        _ => 512,
-    };
-    let mut count = 1;
-    while count < 128 && boundary(count, rate, div, 4) + 4 <= values.len() {
-        count += 1;
-    }
+    let parts = partitions(values.len(), format);
+    let count = parts.len();
     if count < 2 {
         return Err(InvalidData("invalid legacy partition count"));
     }
     let mut codes = [0; 128];
     modes(r, &mut codes[..count])?;
     let bits = r.get(5)?;
-    let mut start = 0;
-    for (i, &mode) in codes[..count].iter().enumerate() {
-        let end = if i + 1 == count {
-            values.len()
-        } else {
-            boundary(i + 1, rate, div, 4)
-        };
-        segment(r, &mut values[start..end], mode, bits, true)?;
-        start = end;
+    for (range, &mode) in parts.zip(&codes) {
+        segment(r, &mut values[range], mode, bits, true)?;
     }
     Ok(())
 }
@@ -239,12 +242,12 @@ impl Filter {
     }
 }
 
-fn warmup(r: &mut Reader<impl Read>, v: &mut [i32], rate: usize) -> Result<()> {
+fn warmup(r: &mut Reader<impl Read>, v: &mut [i32], format: Format) -> Result<()> {
     let order = r.get(2)? as usize;
     if order > 2 {
         return Err(InvalidData("invalid legacy warmup"));
     }
-    residual(r, v, rate)?;
+    residual(r, v, format)?;
     integrate(v, order);
     Ok(())
 }
@@ -285,7 +288,7 @@ fn channel(
         }
         let part = &mut v[1 + start..=end];
         if r.get(1)? == 0 {
-            warmup(r, part, rate)?;
+            warmup(r, part, info.format)?;
         } else {
             let s = r.get(4)?;
             let order = [
@@ -294,9 +297,9 @@ fn channel(
             if order >= part.len() {
                 return Err(InvalidData("short legacy predictor"));
             }
-            warmup(r, &mut part[..order], rate)?;
+            warmup(r, &mut part[..order], info.format)?;
             let filter = Filter::read(r, order, s)?;
-            residual(r, &mut part[order..], rate)?;
+            residual(r, &mut part[order..], info.format)?;
             filter.restore(part, history);
         }
         start = end;
