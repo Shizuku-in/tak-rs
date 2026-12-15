@@ -89,7 +89,7 @@ fn parallel_encoder_stops_after_output_failure() {
 }
 
 #[test]
-fn high_compression_recovers_an_inverted_channel_with_a_six_sample_delay() {
+fn high_compression_recovers_a_delayed_inverted_channel() {
     let mut seed = 233u32;
     let noise: Vec<_> = (0..2054)
         .map(|_| {
@@ -97,17 +97,20 @@ fn high_compression_recovers_an_inverted_channel_with_a_six_sample_delay() {
             (seed as i32) >> 9
         })
         .collect();
-    let samples: Vec<_> = (6..noise.len())
-        .flat_map(|i| [noise[i], -noise[i - 6]])
-        .collect();
-    let mut config = tak::EncoderConfig::from(Format { bits: 24, ..PCM });
-    config.compression = tak::Compression::High;
-    let mut encoder = Encoder::streaming(Vec::new(), config, 2048).unwrap();
-    encoder.write_samples(&samples).unwrap();
-    let bytes = encoder.finish().unwrap();
-    // Independent white noise costs almost three bytes per sample.
-    assert!(bytes.len() < samples.len() * 5 / 2);
-    assert_eq!(tak::decode(&bytes).unwrap().samples, samples);
+    for (legacy, delay) in [(false, 6), (true, 4)] {
+        let samples: Vec<_> = (6..noise.len())
+            .flat_map(|i| [noise[i], -noise[i - delay]])
+            .collect();
+        let mut config = tak::EncoderConfig::from(Format { bits: 24, ..PCM });
+        config.legacy = legacy;
+        config.compression = tak::Compression::High;
+        let mut encoder = Encoder::streaming(Vec::new(), config, 2048).unwrap();
+        encoder.write_samples(&samples).unwrap();
+        let bytes = encoder.finish().unwrap();
+        // Independent white noise costs almost three bytes per sample.
+        assert!(bytes.len() < samples.len() * 5 / 2);
+        assert_eq!(tak::decode(&bytes).unwrap().samples, samples);
+    }
 }
 
 #[test]

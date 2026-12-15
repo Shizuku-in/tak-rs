@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::{Book, Filter, ORDERS, boundary, partitions, small_extra};
-use crate::{Compression, Format, StreamInfo, bits::Writer, frame, predict};
+use crate::{Compression, Format, StreamInfo, bits::Writer, frame, predict, stereo};
 
 struct Segment<'a> {
     values: &'a [i32],
@@ -201,7 +201,12 @@ impl Filter {
         }
         let width = |group: &[i32; 4]| {
             let mask = group.iter().fold(0, |m, &k| m | (k ^ (k >> 31)) as u32);
-            33 - mask.leading_zeros()
+            // TAKC 1.0.4 treats a one-bit group as all zeros, even for -1.
+            if mask == 0 && group.contains(&-1) {
+                2
+            } else {
+                33 - mask.leading_zeros()
+            }
         };
         let groups = self.taps.as_chunks::<4>().0;
         let max = groups.iter().map(width).max().unwrap();
@@ -235,8 +240,8 @@ fn block(values: &[i32], format: Format, level: Compression) -> Writer {
     let mut direct = Writer::default();
     direct.put(0, 1);
     warmup(&mut direct, values, format);
-    let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap();
-    if peak == 0 || values.len() < 64 {
+    let bits = stereo::peak(values);
+    if bits == 0 || values.len() < 64 {
         return direct;
     }
     let limit = match level {
@@ -264,7 +269,7 @@ fn block(values: &[i32], format: Format, level: Compression) -> Writer {
             selected.extend_from_slice(taps);
         }
     });
-    let shift = (32 - peak.leading_zeros()).saturating_sub(13);
+    let shift = bits.saturating_sub(13);
     let mut best = direct;
     for (_, model) in models {
         if model.is_empty() {
@@ -304,7 +309,8 @@ fn block(values: &[i32], format: Format, level: Compression) -> Writer {
     best
 }
 
-fn channel(out: &mut Writer, values: &[i32], format: Format, level: Compression) {
+fn channel(values: &[i32], format: Format, level: Compression) -> Writer {
+    let mut out = Writer::default();
     out.put(0, 1); // No channel-wide prefilter.
     let full = block(values, format, level);
     if level != Compression::Fast && values.len() >= 1024 && full.bit_len() > 32 {
@@ -319,12 +325,74 @@ fn channel(out: &mut Writer, values: &[i32], format: Format, level: Compression)
                 out.put(index as u32, 6);
                 out.append(&left);
                 out.append(&right);
-                return;
+                return out;
             }
         }
     }
     out.put(0, 3);
     out.append(&full);
+    out
+}
+
+fn cross(x: &[i32], y: &[i32]) -> (Writer, Vec<i32>) {
+    let filter = Filter {
+        shift: stereo::peak(x).max(stereo::peak(y)).saturating_sub(13),
+        frac: 10,
+        taps: stereo::fit::<8>(x, y).to_vec(),
+    };
+    let mut header = Writer::default();
+    let mut errors = y.to_vec();
+    let end = x.len() - 3;
+    header.put(u32::from(stereo::edge(&x[..4], &mut errors[..4])), 1);
+    header.put(u32::from(stereo::edge(&x[end..], &mut errors[end..])), 1);
+    header.put(filter.shift, 4);
+    header.put(1, 2);
+    filter.write(&mut header);
+    let history: Vec<_> = x.iter().map(|&v| filter.input(v)).collect();
+    for (w, e) in history.windows(8).zip(&mut errors[4..end]) {
+        *e = filter.predict(w) - *e;
+    }
+    (header, errors)
+}
+
+fn search(format: Format, x: &[i32], y: &[i32], starts: &[Writer; 2]) -> Writer {
+    let mut best = Writer::default();
+    let mut cost = usize::MAX;
+    let mut consider = |mode, main: &Writer, header: &Writer, other: &Writer| {
+        let bits = main.bit_len() + header.bit_len() + other.bit_len();
+        if bits < cost {
+            cost = bits;
+            let first = usize::from(matches!(mode, 2 | 4));
+            best = Writer::default();
+            best.put(mode, 3);
+            best.append(&starts[first]);
+            best.append(main);
+            best.append(header);
+            best.append(&starts[1 - first]);
+            best.append(other);
+        }
+    };
+    let encode = |v: &[i32]| channel(v, format, Compression::High);
+    let empty = Writer::default();
+    let left = encode(x);
+    let side: Vec<_> = x.iter().zip(y).map(|(&l, &r)| r - l).collect();
+    let diff = encode(&side);
+    consider(3, &left, &empty, &diff);
+    if x == y {
+        return best;
+    }
+    let right = encode(y);
+    let mid: Vec<_> = x.iter().zip(side).map(|(&l, s)| l + (s >> 1)).collect();
+    consider(0, &left, &empty, &right);
+    consider(4, &right, &empty, &diff);
+    consider(5, &encode(&mid), &empty, &diff);
+    if x.len() >= 256 {
+        for (mode, a, b, main) in [(1, x, y, left), (2, y, x, right)] {
+            let (header, errors) = cross(a, b);
+            consider(mode, &main, &header, &encode(&errors));
+        }
+    }
+    best
 }
 
 pub fn encode(
@@ -334,10 +402,16 @@ pub fn encode(
     level: Compression,
 ) -> Writer {
     let mut out = Writer::default();
-    for p in &mut *planes {
+    let mut starts = [Writer::default(), Writer::default()];
+    for ((p, &shift), start) in planes.iter_mut().zip(shifts).zip(&mut starts) {
+        start.put_shift(shift);
+        start.put(p[0] as u32, info.format.bits - shift);
         frame::difference(p, 1);
     }
     let first = if let [left, right] = planes {
+        if level == Compression::High {
+            return search(info.format, &left[1..], &right[1..], &starts);
+        }
         let mode = frame::decorrelate(left, right);
         out.put([0, 3, 4, 5][mode as usize], 3);
         usize::from(mode == 2)
@@ -346,10 +420,26 @@ pub fn encode(
     };
     for i in 0..planes.len() {
         let c = i ^ first;
-        let shift = shifts[c];
-        out.put_shift(shift);
-        out.put(planes[c][0] as u32, info.format.bits - shift);
-        channel(&mut out, &planes[c][1..], info.format, level);
+        out.append(&starts[c]);
+        out.append(&channel(&planes[c][1..], info.format, level));
     }
     out
+}
+
+#[test]
+fn negative_unit_taps_use_a_sign_bit_in_legacy_decoders() {
+    let filter = Filter {
+        shift: 0,
+        frac: 10,
+        taps: vec![0, 0, -1, -1, 2060, 0, 0, 1],
+    };
+    let mut writer = Writer::default();
+    filter.write(&mut writer);
+    let mut bytes = Vec::new();
+    writer.finish(&mut bytes);
+    let mut input = std::io::BufReader::new(bytes.as_slice());
+    let mut reader = crate::bits::Reader::new(&mut input);
+    assert_eq!(reader.get(3).unwrap(), 0);
+    // A round trip with a newer decoder also succeeds at width 1.
+    assert_eq!(reader.get(4).unwrap(), 2);
 }

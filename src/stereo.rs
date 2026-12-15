@@ -25,7 +25,7 @@ fn header(shift: u32) -> Writer {
     out
 }
 
-fn peak(values: &[i32]) -> u32 {
+pub fn peak(values: &[i32]) -> u32 {
     32 - values
         .iter()
         .map(|x| x.unsigned_abs())
@@ -59,7 +59,7 @@ fn weighted(x: &[i32], y: &[i32]) -> Filter {
 
 // Fit a centered FIR by least squares. A small diagonal term keeps the
 // system invertible for tonal signals and repeated samples.
-fn fit<const N: usize>(x: &[i32], y: &[i32]) -> [i32; N] {
+pub fn fit<const N: usize>(x: &[i32], y: &[i32]) -> [i32; N] {
     let mut cov = [[0.0; N]; N];
     let mut rhs = [0.0; N];
     let step = x.len().div_ceil(1024);
@@ -92,7 +92,7 @@ fn fit<const N: usize>(x: &[i32], y: &[i32]) -> [i32; N] {
     rhs.map(|a| (a * 1024.0).round().clamp(-8192.0, 8191.0) as i32)
 }
 
-fn edge(x: &[i32], y: &mut [i32]) -> bool {
+pub fn edge(x: &[i32], y: &mut [i32]) -> bool {
     let direct: u32 = y.iter().map(|v| v.unsigned_abs()).sum();
     let side: u32 = x
         .iter()
