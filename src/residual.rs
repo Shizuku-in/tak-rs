@@ -90,14 +90,11 @@ impl Book {
     }
 
     fn decode(self, input: &mut Reader<impl Read>) -> Result<i32> {
-        let mut x = input.get(self.width)?;
-        if x >= self.short && input.get(1)? == 1 {
+        let (mut x, ext) = input.prefix(self.width, self.short)?;
+        if ext == 1 {
             let base = 1 << self.width;
             if x >= base - self.group {
-                let mut q = 0;
-                while q < 9 && input.get(1)? == 0 {
-                    q += 1;
-                }
+                let mut q = input.unary(9)?;
                 if q == 9 {
                     let mut w = input.get(3)?;
                     if w == 7 {
@@ -334,10 +331,7 @@ pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
 }
 
 fn next_mode(input: &mut Reader<impl Read>, prev: u32) -> Result<u32> {
-    let mut n = 0;
-    while n < 6 && input.get(1)? == 0 {
-        n += 1;
-    }
+    let n = input.unary(6)? as i32;
     let delta = match n {
         0 => 0,
         1 => -1,

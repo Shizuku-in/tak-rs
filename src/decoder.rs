@@ -22,6 +22,7 @@ pub struct Decoder<R> {
     info: StreamInfo,
     metadata: Metadata,
     samples: Vec<i32>,
+    scratch: frame::Scratch,
     position: u64,
     offset: u64,
     state: State,
@@ -39,6 +40,7 @@ impl<R: Read> Decoder<R> {
             md5: metadata.md5.map(|_| Md5::new()),
             metadata,
             samples: Vec::with_capacity(info.frame_samples() * info.format.channels),
+            scratch: frame::Scratch::default(),
             position: 0,
             offset: 0,
             state: State::Ready,
@@ -81,9 +83,9 @@ impl<R: Read> Decoder<R> {
         {
             return Err(InvalidData("sample count mismatch"));
         }
-        self.samples.clear();
         let mut payload = Reader::new(&mut self.input);
-        frame::decode(self.info, h.len, &mut payload, &mut self.samples)?;
+        self.scratch
+            .decode(self.info, h.len, &mut payload, &mut self.samples)?;
         let bytes = h.bytes + payload.finish()?;
         if !self.info.format.in_range(&self.samples) {
             return Err(InvalidData("decoded PCM out of range"));

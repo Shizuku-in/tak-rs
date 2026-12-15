@@ -12,13 +12,12 @@ use crate::{
 };
 use std::io::Read;
 
-fn coefficients(r: &mut Reader<impl Read>, order: usize) -> Result<(Vec<i32>, u32)> {
+fn coefficients(r: &mut Reader<impl Read>, reflection: &mut [i32]) -> Result<u32> {
     let precision = r.get(1)? + 5;
     let reduction = if r.get(1)? == 0 { 0 } else { r.get(3)? + 1 };
     if reduction > 7 {
         return Err(InvalidData("invalid predictor precision"));
     }
-    let mut reflection = vec![0; order];
     let mut width = precision + 1;
     let mut base = width;
     for (i, k) in reflection.iter_mut().enumerate() {
@@ -34,8 +33,8 @@ fn coefficients(r: &mut Reader<impl Read>, order: usize) -> Result<(Vec<i32>, u3
             r.signed(width)? << (9 - precision)
         };
     }
-    expand(&mut reflection, reduction);
-    Ok((reflection, 10 - reduction))
+    expand(reflection, reduction);
+    Ok(10 - reduction)
 }
 
 // Both directions must round identically at each step of the Q15 recursion.
@@ -69,6 +68,41 @@ const MAX_ORDER: usize = 128;
 const ORDERS: [usize; 15] = [
     4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256,
 ];
+const MAX_TAPS: usize = ORDERS[ORDERS.len() - 1];
+
+fn restore(values: &mut [i32], taps: &[i32], shift: u32, frac: u32) {
+    let order = taps.len();
+    let mut coeff = [0i16; MAX_TAPS];
+    for (k, &tap) in coeff.iter_mut().zip(taps) {
+        let Ok(t) = i16::try_from(tap) else {
+            for i in order..values.len() {
+                values[i] =
+                    predict(&values[i - order..i], taps, shift, frac).wrapping_sub(values[i]);
+            }
+            return;
+        };
+        *k = t;
+    }
+
+    // Mirroring the ring keeps each dot product contiguous. Shift each
+    // reconstructed sample just once, including reused subframe history.
+    let (initial, rest) = values.split_at_mut(order);
+    let mut history = [0i16; 2 * MAX_TAPS];
+    for (h, &v) in history.iter_mut().zip(&*initial) {
+        *h = (v >> shift) as i16;
+    }
+    for chunk in rest.chunks_mut(order) {
+        for (i, v) in chunk.iter_mut().enumerate() {
+            let mut sum = 1i32 << (frac - 1);
+            for (&x, &k) in history[i..i + order].iter().zip(&coeff[..order]) {
+                sum = sum.wrapping_add(i32::from(x) * i32::from(k));
+            }
+            *v = ((sum >> frac).clamp(-8192, 8191) << shift).wrapping_sub(*v);
+            history[i] = (*v >> shift) as i16;
+            history[i + order] = history[i];
+        }
+    }
+}
 
 // Taper both ends to reduce the influence of frame boundaries on the fit.
 fn autocorrelation(values: &[i32], limit: usize) -> [f64; MAX_ORDER + 1] {
@@ -366,12 +400,11 @@ pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Re
                 integrate(&mut values[start..first], warmup);
             }
             let shift = r.shift()?;
-            let (taps, frac) = coefficients(r, order)?;
+            let mut taps = [0; MAX_TAPS];
+            let taps = &mut taps[..order];
+            let frac = coefficients(r, taps)?;
             residual::decode(r, &mut values[first..end], rate)?;
-            for i in first..end {
-                values[i] =
-                    predict(&values[i - order..i], &taps, shift, frac).wrapping_sub(values[i]);
-            }
+            restore(&mut values[first - order..end], taps, shift, frac);
         }
         previous = end - start;
         start = end;
@@ -382,6 +415,30 @@ pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirrored_history_matches_scalar_prediction_across_wraps() {
+        let mut seed = 233u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as i32
+        };
+        for order in ORDERS {
+            let mut taps: Vec<_> = (0..order).map(|_| next() >> 16).collect();
+            let input: Vec<_> = (0..4 * order + 3).map(|_| next()).collect();
+            for (shift, frac) in [(0, 10), (11, 3)] {
+                let mut expected = input.clone();
+                for i in order..expected.len() {
+                    expected[i] = predict(&expected[i - order..i], &taps, shift, frac)
+                        .wrapping_sub(expected[i]);
+                }
+                let mut actual = input.clone();
+                restore(&mut actual, &taps, shift, frac);
+                assert_eq!(actual, expected);
+                taps[order - 1] = 32768;
+            }
+        }
+    }
 
     #[test]
     fn split_distinct_periods_without_losing_filter_history() {

@@ -5,14 +5,6 @@ use crate::Error::InvalidData;
 use crate::{Result, StreamInfo, bits::Reader, frame::integrate};
 use std::io::Read;
 
-fn unary(r: &mut Reader<impl Read>, limit: u32) -> Result<u32> {
-    let mut n = 0;
-    while n < limit && r.get(1)? == 0 {
-        n += 1;
-    }
-    Ok(n)
-}
-
 fn signed(r: &mut Reader<impl Read>, x: i32) -> Result<i32> {
     Ok(if r.get(1)? == 1 { -x } else { x })
 }
@@ -33,10 +25,10 @@ fn modes(r: &mut Reader<impl Read>, modes: &mut [u32]) -> Result<()> {
     modes[0] = m as u32;
     for v in &mut modes[1..] {
         let delta = if kind == 1 {
-            unary(r, 9)?
+            r.unary(9)?
         } else {
             match r.get(2)? {
-                0 => unary(r, 7)? + 2,
+                0 => r.unary(7)? + 2,
                 code => {
                     m += [0, 0, -1, 1][code as usize];
                     0
@@ -90,7 +82,7 @@ fn segment(
             *v = if x != 0 {
                 if x <= pivot { x - 1 } else { pivot - x }
             } else {
-                let n = unary(r, 4)? as i32;
+                let n = r.unary(4)? as i32;
                 if n < 4 {
                     signed(r, pivot + n)?
                 } else {
@@ -125,15 +117,15 @@ fn segment(
         ceil_log((limit - escape) / stride + 1)
     };
     for v in values {
-        let x = r.get(width)?;
+        let (x, sign) = r.prefix(width, short)?;
         if x < short {
             *v = (x >> 1) as i32 ^ -((x & 1) as i32);
         } else {
-            let sign = -(r.get(1)? as i32);
+            let sign = -(sign as i32);
             let magnitude = if x < start {
                 x - short / 2
             } else {
-                let q = unary(r, 9)?;
+                let q = r.unary(9)?;
                 let q = if q == 9 { q + r.get(extra)? } else { q };
                 (x - start + base).wrapping_add(stride.wrapping_mul(q))
             };
@@ -223,7 +215,8 @@ impl Filter {
     // Legacy predictors truncate inputs toward zero, then round the magnitude
     // of the dot product. An arithmetic right shift would bias negative PCM.
     fn input(&self, x: i32) -> i32 {
-        x / (1 << self.shift)
+        let bias = (x >> 31) & ((1 << self.shift) - 1);
+        (x + bias) >> self.shift
     }
 
     fn predict(&self, history: &[i32]) -> i32 {
@@ -235,9 +228,9 @@ impl Filter {
         (sum.signum() * magnitude as i32) << self.shift
     }
 
-    fn restore(&self, values: &mut [i32]) {
+    fn restore(&self, values: &mut [i32], history: &mut Vec<i32>) {
         let order = self.taps.len();
-        let mut history = Vec::with_capacity(values.len());
+        history.clear();
         history.extend(values[..order].iter().map(|&v| self.input(v)));
         for (i, value) in values[order..].iter_mut().enumerate() {
             *value = self.predict(&history[i..]).wrapping_sub(*value);
@@ -260,6 +253,7 @@ fn channel(
     r: &mut Reader<impl Read>,
     v: &mut [i32],
     info: StreamInfo,
+    history: &mut Vec<i32>,
 ) -> Result<(u32, Option<Filter>)> {
     let shift = r.shift()?;
     if shift >= info.format.bits {
@@ -303,7 +297,7 @@ fn channel(
             warmup(r, &mut part[..order], rate)?;
             let filter = Filter::read(r, order, s)?;
             residual(r, &mut part[order..], rate)?;
-            filter.restore(part);
+            filter.restore(part, history);
         }
         start = end;
     }
@@ -312,10 +306,11 @@ fn channel(
 
 pub fn decode(
     info: StreamInfo,
-    len: usize,
     r: &mut Reader<impl Read>,
-    samples: &mut Vec<i32>,
+    planes: &mut [Vec<i32>],
+    history: &mut Vec<i32>,
 ) -> Result<()> {
+    let len = planes[0].len();
     let mode = if info.format.channels == 2 {
         r.get(3)?
     } else {
@@ -324,11 +319,10 @@ pub fn decode(
     if mode > 5 {
         return Err(InvalidData("invalid legacy stereo mode"));
     }
-    let mut planes = [vec![0; len], vec![0; len]];
     let first = usize::from(matches!(mode, 2 | 4));
     let mut params = [(0, None), (0, None)];
-    params[first] = channel(r, &mut planes[first], info)?;
-    if info.format.channels == 2 {
+    params[first] = channel(r, &mut planes[first], info, history)?;
+    if let [left, right] = planes {
         let cross = if matches!(mode, 1 | 2) {
             let flags = r.get(2)?;
             let shift = r.get(4)?;
@@ -339,15 +333,16 @@ pub fn decode(
         } else {
             None
         };
-        params[1 - first] = channel(r, &mut planes[1 - first], info)?;
-        let [l, r] = &mut planes;
-        let (l, r) = (&mut l[1..], &mut r[1..]);
+        let second = if first == 0 { &mut *right } else { &mut *left };
+        params[1 - first] = channel(r, second, info, history)?;
+        let (l, r) = (&mut left[1..], &mut right[1..]);
         if let Some((flags, filter)) = cross {
             let (source, target) = if mode == 1 { (l, r) } else { (r, l) };
-            let inputs: Vec<_> = source.iter().map(|&v| filter.input(v)).collect();
+            history.clear();
+            history.extend(source.iter().map(|&v| filter.input(v)));
             for (i, y) in target.iter_mut().enumerate() {
                 if i >= 4 && i + 4 <= source.len() {
-                    *y = filter.predict(&inputs[i - 4..i + 4]).wrapping_sub(*y);
+                    *y = filter.predict(&history[i - 4..i + 4]).wrapping_sub(*y);
                 } else if flags & (if i < 4 { 1 } else { 2 }) != 0 {
                     *y = y.wrapping_add(source[i]);
                 }
@@ -366,18 +361,13 @@ pub fn decode(
             }
         }
     }
-    for (v, (shift, filter)) in planes.iter_mut().zip(params).take(info.format.channels) {
+    for (v, (shift, filter)) in planes.iter_mut().zip(params) {
         if let Some(f) = filter {
-            f.restore(&mut v[1..]);
+            f.restore(&mut v[1..], history);
         }
         integrate(v, 1);
         for x in v {
             *x <<= shift;
-        }
-    }
-    for i in 0..len {
-        for v in &planes[..info.format.channels] {
-            samples.push(v[i]);
         }
     }
     Ok(())

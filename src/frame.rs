@@ -357,17 +357,61 @@ fn channel(
     Ok((shift, order))
 }
 
-pub fn decode(
+#[derive(Default)]
+pub struct Scratch {
+    planes: [Vec<i32>; MAX_CHANNELS],
+    legacy_history: Vec<i32>,
+}
+
+impl Scratch {
+    pub fn decode(
+        &mut self,
+        info: StreamInfo,
+        len: usize,
+        r: &mut Reader<impl Read>,
+        samples: &mut Vec<i32>,
+    ) -> Result<()> {
+        let planes = &mut self.planes[..info.format.channels];
+        for plane in &mut *planes {
+            plane.resize(len, 0);
+        }
+        if info.codec == 0 && len >= 16 {
+            crate::legacy::decode(info, r, planes, &mut self.legacy_history)?;
+        } else {
+            decode_planes(info, len, r, planes)?;
+        }
+        samples.resize(len * planes.len(), 0);
+        match planes {
+            [mono] => samples.copy_from_slice(mono),
+            [left, right] => {
+                for (pair, (&l, &r)) in samples
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(left.iter().zip(&*right))
+                {
+                    *pair = [l, r];
+                }
+            }
+            _ => {
+                for (i, group) in samples.chunks_exact_mut(planes.len()).enumerate() {
+                    for (v, plane) in group.iter_mut().zip(&*planes) {
+                        *v = plane[i];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode_planes(
     info: StreamInfo,
     len: usize,
     r: &mut Reader<impl Read>,
-    samples: &mut Vec<i32>,
+    planes: &mut [Vec<i32>],
 ) -> Result<()> {
-    if info.codec == 0 && len >= 16 {
-        return crate::legacy::decode(info, len, r, samples);
-    }
     let channels = info.format.channels;
-    let mut planes = [const { Vec::new() }; MAX_CHANNELS];
     let mut params = [(0, 0); MAX_CHANNELS];
     let mut entries = [Entry::default(); MAX_CHANNELS];
     let count = if info.codec == 4 && len >= 16 && r.get(1)? != 0 {
@@ -385,29 +429,24 @@ pub fn decode(
     } in &entries[..count]
     {
         if mode == 3 {
-            planes[source].resize(len, 0);
             params[source] = channel(info, r, &mut planes[source])?;
         }
-        planes[c].resize(len, 0);
         params[c] = channel(info, r, &mut planes[c])?;
         if mode != 0 {
             let [left, right] = planes.get_disjoint_mut([source, c]).unwrap();
             stereo::restore_pair(r, &mut left[1..], &mut right[1..], mode)?;
         }
     }
-    if info.codec == 2 && channels == 2 && len >= 16 {
-        let [left, right, ..] = &mut planes;
+    if info.codec == 2
+        && len >= 16
+        && let [left, right] = planes
+    {
         stereo::decode(r, left, right, info.format.rate)?;
     }
     for (values, (shift, order)) in planes.iter_mut().zip(params).take(channels) {
         integrate(values, order);
         for value in values {
             *value <<= shift;
-        }
-    }
-    for i in 0..len {
-        for plane in &planes[..channels] {
-            samples.push(plane[i]);
         }
     }
     Ok(())

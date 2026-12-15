@@ -17,7 +17,7 @@ impl<R: Read> Read for ShortReads<R> {
         if self.1 {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let n = buf.len().min(3);
+        let n = buf.len().min(1);
         self.0.read(&mut buf[..n])
     }
 }

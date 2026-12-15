@@ -3,8 +3,8 @@
 use crate::{Error, Result};
 use std::io::{self, BufRead, BufReader, Read};
 
-const CRC24: [u32; 256] = {
-    let mut table = [0; 256];
+const CRC24: [[u32; 256]; 4] = {
+    let mut table = [[0; 256]; 4];
     let mut i = 0;
     while i < 256 {
         let mut crc = (i as u32) << 16;
@@ -13,16 +13,34 @@ const CRC24: [u32; 256] = {
             crc = (crc << 1) ^ if crc & 0x800000 != 0 { 0x1864cfb } else { 0 };
             bit += 1;
         }
-        table[i] = crc;
+        table[0][i] = crc;
         i += 1;
+    }
+    let mut n = 1;
+    while n < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let crc = table[n - 1][i];
+            table[n][i] = (crc << 8) ^ table[0][(crc >> 16) as u8 as usize];
+            i += 1;
+        }
+        n += 1;
     }
     table
 };
 
 fn update_crc(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
+    let (words, rest) = data.as_chunks::<4>();
+    for &[a, b, c, d] in words {
+        let [x, y, z, _] = crc.to_le_bytes();
+        crc = CRC24[3][(a ^ z) as usize]
+            ^ CRC24[2][(b ^ y) as usize]
+            ^ CRC24[1][(c ^ x) as usize]
+            ^ CRC24[0][d as usize];
+    }
+    for &byte in rest {
         let index = (crc >> 16) as u8 ^ byte;
-        crc = (crc << 8) ^ CRC24[index as usize];
+        crc = (crc << 8) ^ CRC24[0][index as usize];
     }
     crc
 }
@@ -124,7 +142,7 @@ impl<'a, R: Read> Reader<'a, R> {
     }
 
     #[inline]
-    pub fn get(&mut self, width: u32) -> Result<u32> {
+    fn ensure(&mut self, width: u32) -> Result<()> {
         debug_assert!(width <= 32);
         while self.left < width {
             let bytes = &self.src.buffer()[self.offset..];
@@ -140,10 +158,40 @@ impl<'a, R: Read> Reader<'a, R> {
                 self.refill()?;
             }
         }
+        Ok(())
+    }
+
+    // Read an optional extension bit in the same step as its prefix.
+    #[inline]
+    pub fn prefix(&mut self, width: u32, short: u32) -> Result<(u32, u32)> {
+        self.ensure(width + 1)?;
+        let x = self.cached as u32 & ((1 << width) - 1);
+        let ext = u32::from(x >= short);
+        let next = (self.cached as u32 >> width) & ext;
+        self.cached >>= width + ext;
+        self.left -= width + ext;
+        Ok((x, next))
+    }
+
+    #[inline]
+    pub fn get(&mut self, width: u32) -> Result<u32> {
+        self.ensure(width)?;
         let value = self.cached & ((1 << width) - 1);
         self.cached >>= width;
         self.left -= width;
         Ok(value as u32)
+    }
+
+    #[inline]
+    pub fn unary(&mut self, limit: u32) -> Result<u32> {
+        // At most eight bits of lookahead can belong to the trailing CRC.
+        debug_assert!((1..=9).contains(&limit));
+        self.ensure(limit)?;
+        let count = self.cached.trailing_zeros().min(limit);
+        let used = (count + 1).min(limit);
+        self.cached >>= used;
+        self.left -= used;
+        Ok(count)
     }
 
     pub fn signed(&mut self, width: u32) -> Result<i32> {
@@ -160,6 +208,7 @@ impl<'a, R: Read> Reader<'a, R> {
     }
 
     pub fn finish(mut self) -> Result<u64> {
+        let padding = self.cached & ((1 << (self.left % 8)) - 1);
         self.offset -= (self.left / 8) as usize;
         self.consume();
         let mut crc = [0; 3];
@@ -167,6 +216,37 @@ impl<'a, R: Read> Reader<'a, R> {
         if crc != self.crc.to_le_bytes()[..3] {
             return Err(Error::CrcMismatch);
         }
+        if padding != 0 {
+            return Err(Error::InvalidData("nonzero padding bits"));
+        }
         Ok(self.read + 3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookahead_preserves_crc_and_rejects_nonzero_padding() {
+        for byte in [1u8, 0x81] {
+            let mut bytes = vec![byte];
+            bytes.extend(crc24(&[byte]));
+            bytes.extend(b"tail");
+            for size in 1..=bytes.len() {
+                let mut input = BufReader::with_capacity(size, bytes.as_slice());
+                let mut r = Reader::new(&mut input);
+                assert_eq!(r.unary(9).unwrap(), 0);
+                assert_eq!(r.prefix(6, 1).unwrap(), (0, 0));
+                if byte == 1 {
+                    assert_eq!(r.finish().unwrap(), 4);
+                } else {
+                    assert!(matches!(r.finish(), Err(Error::InvalidData(_))));
+                }
+                let mut rest = Vec::new();
+                input.read_to_end(&mut rest).unwrap();
+                assert_eq!(rest, b"tail");
+            }
+        }
     }
 }
