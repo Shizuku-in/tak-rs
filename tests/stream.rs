@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use tak::{Decoder, Encoder, Error, Format, Frame};
 
 const PCM: Format = Format {
@@ -278,6 +278,56 @@ fn checks_audio_digest_even_when_all_block_crcs_are_valid() {
         decoder.next_frame_or_gap(),
         Err(Error::Md5Mismatch)
     ));
+}
+
+#[test]
+fn recover_length_when_only_the_last_frame_knows_the_count() {
+    let samples: Vec<_> = (0..4103).flat_map(|i| [i, -i]).collect();
+    let frames = |mut encoder: Encoder<Cursor<Vec<u8>>>| {
+        encoder.write_samples(&samples).unwrap();
+        let bytes = encoder.finish().unwrap().into_inner();
+        let mut decoder = Decoder::new(Cursor::new(&bytes)).unwrap();
+        decoder.next_frame().unwrap();
+        let last = decoder.into_inner().stream_position().unwrap() as usize;
+        (bytes, last)
+    };
+    let (mut bytes, split) = frames(Encoder::new(Cursor::new(Vec::new()), PCM).unwrap());
+    let (known, last) =
+        frames(Encoder::with_sample_count(Cursor::new(Vec::new()), PCM, 4103).unwrap());
+    bytes[0] ^= 1;
+    for replace_last in [false, true] {
+        if replace_last {
+            bytes.truncate(split);
+            bytes.extend_from_slice(&known[last..]);
+            bytes.extend([0; 70000]); // The final header may precede a large tag.
+        }
+        let (mut decoder, warning) = Decoder::new_recovering(Cursor::new(&bytes)).unwrap();
+        assert!(warning.is_some());
+        assert_eq!(decoder.info().total_samples, Some(4103));
+        let mut pcm = vec![0; samples.len()];
+        assert_eq!(decoder.read_samples(&mut pcm).unwrap(), samples.len());
+        assert_eq!(pcm, samples);
+    }
+}
+
+#[test]
+fn recover_without_file_header_or_first_frame() {
+    let bytes = include_bytes!("data/stereo.tak");
+    let mut original = Decoder::new(Cursor::new(bytes)).unwrap();
+    let info = original.info();
+    original.next_frame().unwrap();
+    // Frame 1 has no stream info. The final frame supplies it.
+    let (mut decoder, warning) = Decoder::new_recovering(original.into_inner()).unwrap();
+    assert!(warning.is_some());
+    assert_eq!(decoder.info(), info);
+    let Some(Frame::Gap { samples, .. }) = decoder.next_frame_or_gap().unwrap() else {
+        panic!("expected the missing first frame");
+    };
+    assert_eq!(samples, 0..512);
+    let pcm = tak::decode(bytes).unwrap().samples;
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &pcm[1024..2048]);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &pcm[2048..]);
+    assert!(Decoder::new_recovering(Cursor::new(&bytes[..16])).is_err());
 }
 
 #[test]

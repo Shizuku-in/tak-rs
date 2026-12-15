@@ -76,9 +76,17 @@ fn wav_metadata_pipes_and_failed_outputs() {
     assert_eq!(decoded.stdout, wav);
 
     let mut broken = encoded.stdout;
+    let run = |args: &[&str]| tak().current_dir(&dir).args(args).output().unwrap();
+    broken[8] ^= 1;
+    fs::write(dir.join("header.tak"), &broken).unwrap();
+    assert!(!run(&["decode", "header.tak", "-o", "-"]).status.success());
+    let recovered = run(&["decode", "--recover", "header.tak", "-o", "-"]);
+    assert!(recovered.status.success());
+    assert!(String::from_utf8_lossy(&recovered.stderr).contains("frame headers"));
+    assert_eq!(&recovered.stdout[44..47], &wav[44..47]);
+    broken[8] ^= 1;
     *broken.last_mut().unwrap() ^= 1;
     fs::write(dir.join("bad.tak"), broken).unwrap();
-    let run = |args: &[&str]| tak().current_dir(&dir).args(args).output().unwrap();
     let verified = run(&["verify", "bad.tak"]);
     assert!(!verified.status.success());
     assert!(String::from_utf8_lossy(&verified.stderr).contains("frame 0, sample 0"));

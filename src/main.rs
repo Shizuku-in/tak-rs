@@ -28,7 +28,7 @@ const USAGE: &str =
 Use - for stdin or stdout. --no-wave discards the original WAV metadata.
 --legacy writes TAK 1.x for mono or stereo at 8–96 kHz.
 --ignore-size reads PCM until EOF and requires a seekable output file.
---recover replaces damaged audio frames with silence and requires an input file.
+--recover scans for intact headers and mutes damaged frames in a seekable file.
 --start and --samples count samples per channel, starting at zero.";
 
 #[derive(Default)]
@@ -226,7 +226,16 @@ fn decode(input: &OsStr, output: &OsStr, mut opt: Options) -> Result<()> {
         select_track(&mut opt, decoder.info(), None)?;
         decode_to(decoder, output, opt, checked)
     } else {
-        let mut decoder = Decoder::new(File::open(input)?)?;
+        let file = File::open(input)?;
+        let mut decoder = if opt.recover {
+            let (decoder, warning) = Decoder::new_recovering(file)?;
+            if let Some(error) = warning {
+                eprintln!("tak: recovered stream from frame headers ({error})");
+            }
+            decoder
+        } else {
+            Decoder::new(file)?
+        };
         let tags = if opt.track.is_some() && opt.cue.is_none() {
             decoder.read_tags()?
         } else {

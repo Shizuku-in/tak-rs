@@ -3,7 +3,7 @@
 use crate::{
     Error::{self, InvalidData, InvalidInput},
     Metadata, Result, StreamInfo,
-    container::{FrameHeader, INDEX_MASK},
+    container::{FrameHeader, INDEX_MASK, MAX_SAMPLES},
 };
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -26,9 +26,99 @@ impl Index {
 pub(crate) fn scan(
     input: &mut BufReader<impl Read + Seek>,
     info: StreamInfo,
-    mut from: u64,
+    from: u64,
     end: u64,
 ) -> Result<Option<(u64, FrameHeader)>> {
+    Ok(find_header(input, Some(info), from, end)?.map(|(pos, h, _)| (pos, h)))
+}
+
+// A later frame may repeat the stream info missing from earlier frames.
+// Once the format is known, search the prefix again for playable audio.
+pub(crate) fn recover_header(
+    input: &mut BufReader<impl Read + Seek>,
+    known: Option<StreamInfo>,
+    start: u64,
+) -> Result<Option<StreamInfo>> {
+    input.seek(SeekFrom::Start(start))?;
+    let Some((mut offset, header, mut info)) = find_header(input, known, start, u64::MAX)? else {
+        return Ok(None);
+    };
+    if known.is_none() && header.index != 0 {
+        input.seek(SeekFrom::Start(start))?;
+        if let Some((earlier, _)) = scan(input, info, start, offset)? {
+            offset = earlier;
+        }
+    }
+    if info.total_samples.is_none() {
+        info.total_samples = recover_length(input, info, offset)?;
+    }
+    input.seek(SeekFrom::Start(offset))?;
+    Ok(Some(info))
+}
+
+fn recover_length(
+    input: &mut BufReader<impl Read + Seek>,
+    info: StreamInfo,
+    start: u64,
+) -> Result<Option<u64>> {
+    let size = info.frame_samples() as u64;
+    // Pipe encoders often set the sample count only in the final frame.
+    // Search backwards in expanding windows so tags don't hide that header.
+    let mut end = input.seek(SeekFrom::End(0))?;
+    let mut span = 65536;
+    while end > start {
+        let low = end.saturating_sub(span).max(start);
+        let mut from = input.seek(SeekFrom::Start(low))?;
+        let mut matched = false;
+        while let Some((offset, h, mut stream)) = find_header(input, None, from, end)? {
+            from = offset + h.bytes;
+            let count = stream.total_samples.take();
+            if stream == info {
+                matched = true;
+                if h.last
+                    && let Some(n) = count
+                    && ((n - 1) / size) as u32 & INDEX_MASK == h.index
+                    && (n - 1) % size + 1 == h.len as u64
+                {
+                    return Ok(Some(n));
+                }
+            }
+        }
+        if matched {
+            break;
+        }
+        end = low;
+        span = span.saturating_mul(2);
+    }
+    // Without a declared length the 21-bit frame index may have wrapped.
+    // Follow checked headers in order, including gaps between valid frames.
+    let mut from = input.seek(SeekFrom::Start(start))?;
+    let mut next = 0u64;
+    while let Some((offset, header)) = scan(input, info, from, u64::MAX)? {
+        from = offset + header.bytes;
+        let delta = header.index.wrapping_sub(next as u32) & INDEX_MASK;
+        if delta > INDEX_MASK / 2 {
+            continue;
+        }
+        let index = next + u64::from(delta);
+        let end = index * size + header.len as u64;
+        if end > MAX_SAMPLES {
+            return Ok(None);
+        }
+        if header.last {
+            return Ok(Some(end));
+        }
+        next = index + 1;
+    }
+    Ok(None)
+}
+
+fn find_header(
+    input: &mut BufReader<impl Read + Seek>,
+    info: Option<StreamInfo>,
+    mut from: u64,
+    end: u64,
+) -> Result<Option<(u64, FrameHeader, StreamInfo)>> {
     while from < end {
         let bytes = match input.fill_buf() {
             Ok([]) => break,
@@ -45,8 +135,8 @@ pub(crate) fn scan(
         input.consume(skip);
         from += skip as u64;
         if candidate && from < end {
-            match FrameHeader::read(input, info) {
-                Ok(h) => return Ok(Some((from, h))),
+            match FrameHeader::parse(input, info) {
+                Ok((h, info)) => return Ok(Some((from, h, info))),
                 Err(Error::Io(e)) if e.kind() != io::ErrorKind::UnexpectedEof => {
                     return Err(e.into());
                 }

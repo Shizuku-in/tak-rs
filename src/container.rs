@@ -326,30 +326,40 @@ impl SeekTable {
     }
 }
 
-pub(crate) fn metadata(input: &mut BufReader<impl Read>) -> Result<(StreamInfo, Metadata)> {
+// Preserve only fully checked blocks if a later one is damaged.
+#[derive(Default)]
+pub(crate) struct FileHeader {
+    pub info: Option<StreamInfo>,
+    pub metadata: Metadata,
+}
+
+pub(crate) fn metadata(
+    input: &mut BufReader<impl Read>,
+    file: &mut FileHeader,
+) -> Result<StreamInfo> {
     let mut header = [0; 4];
     input.read_exact(&mut header)?;
     if &header != b"tBaK" {
         return Err(InvalidData("missing TAK signature"));
     }
-    let mut info = None;
-    let mut meta = Metadata::default();
+    let meta = &mut file.metadata;
     loop {
         input.read_exact(&mut header)?;
         let size = u32::from_le_bytes(header) as usize >> 8;
         let id = header[0] & 127;
         match id {
-            0 if size == 0 => return Ok((info.ok_or(InvalidData("missing stream info"))?, meta)),
+            0 if size == 0 => return file.info.ok_or(InvalidData("missing stream info")),
             0 => return Err(InvalidData("invalid metadata terminator")),
             1 => {
-                if info.is_some() {
+                if file.info.is_some() {
                     return Err(InvalidData("duplicate stream info"));
                 }
                 let mut r = Reader::new(input);
-                info = Some(StreamInfo::read(&mut r)?);
+                let info = StreamInfo::read(&mut r)?;
                 if r.finish()? != size as u64 {
                     return Err(InvalidData("unexpected stream info length"));
                 }
+                file.info = Some(info);
             }
             2..=4 | 6 | 7 => {
                 if size < 3 {
@@ -398,6 +408,13 @@ pub(crate) struct FrameHeader {
 
 impl FrameHeader {
     pub fn read(input: &mut BufReader<impl Read>, info: StreamInfo) -> Result<Self> {
+        Self::parse(input, Some(info)).map(|(h, _)| h)
+    }
+
+    pub fn parse(
+        input: &mut BufReader<impl Read>,
+        known: Option<StreamInfo>,
+    ) -> Result<(Self, StreamInfo)> {
         let mut h = Reader::new(input);
         if h.get(16)? != 0xa0ff {
             return Err(InvalidData("missing frame sync"));
@@ -409,31 +426,38 @@ impl FrameHeader {
         let index = h.get(21)?;
         let last = flags & 1 != 0;
         let len = if last {
-            h.get(16)? as usize + 1
+            Some(h.get(16)? as usize + 1)
         } else {
-            info.frame_samples()
+            None
         };
-        if len > info.frame_samples() {
-            return Err(InvalidData("invalid final frame length"));
-        }
-        if flags & 2 != 0 {
+        let info = if flags & 2 != 0 {
             let mut repeated = StreamInfo::read(&mut h)?;
             // Streaming encoders can finalize the sample count in metadata only.
-            if repeated.total_samples.is_none() {
-                repeated.total_samples = info.total_samples;
-            }
-            if repeated != info {
-                return Err(InvalidData("inconsistent stream info"));
+            if let Some(info) = known {
+                repeated.total_samples = repeated.total_samples.or(info.total_samples);
+                if repeated != info {
+                    return Err(InvalidData("inconsistent stream info"));
+                }
             }
             if h.get(6)? & 1 != 0 {
                 h.get(25)?;
             }
+            repeated
+        } else {
+            known.ok_or(InvalidData("missing frame stream info"))?
+        };
+        let len = len.unwrap_or_else(|| info.frame_samples());
+        if len > info.frame_samples() {
+            return Err(InvalidData("invalid final frame length"));
         }
-        Ok(Self {
-            index,
-            last,
-            len,
-            bytes: h.finish()?,
-        })
+        Ok((
+            Self {
+                index,
+                last,
+                len,
+                bytes: h.finish()?,
+            },
+            info,
+        ))
     }
 }

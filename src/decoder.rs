@@ -53,8 +53,13 @@ impl<R: Read> Decoder<R> {
     /// Read the TAK file header and check metadata CRCs.
     pub fn new(input: R) -> Result<Self> {
         let mut input = BufReader::new(input);
-        let (info, metadata) = container::metadata(&mut input)?;
-        Ok(Self {
+        let mut header = container::FileHeader::default();
+        let info = container::metadata(&mut input, &mut header)?;
+        Ok(Self::from_header(input, info, header.metadata))
+    }
+
+    fn from_header(input: BufReader<R>, info: StreamInfo, metadata: Metadata) -> Self {
+        Self {
             input,
             info,
             md5: metadata.md5.map(|_| Md5::new()),
@@ -66,7 +71,7 @@ impl<R: Read> Decoder<R> {
             unread: 0,
             offset: 0,
             state: State::Ready,
-        })
+        }
     }
 
     /// Coding parameters read from the file header.
@@ -179,6 +184,31 @@ impl<R: Read> Decoder<R> {
 }
 
 impl<R: Read + Seek> Decoder<R> {
+    /// Open a file even if the metadata is damaged. On recovery the second
+    /// value is the original error. Only CRC-checked headers are used.
+    /// Read with [Self::next_frame_or_gap] to account for missing audio.
+    pub fn new_recovering(input: R) -> Result<(Self, Option<Error>)> {
+        let mut input = BufReader::new(input);
+        let start = input.stream_position()?;
+        let mut file = container::FileHeader::default();
+        match container::metadata(&mut input, &mut file) {
+            Ok(info) => Ok((Self::from_header(input, info, file.metadata), None)),
+            Err(Error::Io(e)) if e.kind() != io::ErrorKind::UnexpectedEof => Err(e.into()),
+            Err(error) => {
+                let Some(info) = crate::seek::recover_header(&mut input, file.info, start)? else {
+                    return Err(error);
+                };
+                // The original byte offsets and embedded WAV sizes may no longer apply.
+                let metadata = Metadata {
+                    md5: file.metadata.md5,
+                    encoder_version: file.metadata.encoder_version,
+                    ..Metadata::default()
+                };
+                Ok((Self::from_header(input, info, metadata), Some(error)))
+            }
+        }
+    }
+
     /// Recover from frame damage by scanning for the next checked frame header.
     /// Gaps advance the position without inventing PCM. Missing audio disables
     /// whole-stream MD5 verification. An MD5 error alone cannot be localized.
