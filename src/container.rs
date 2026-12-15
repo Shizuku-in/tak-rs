@@ -153,7 +153,11 @@ impl StreamInfo {
             bits,
             channels,
         };
-        format.validate()?;
+        format.validate_channels()?;
+        // Accept the wider rate range used by earlier versions of this encoder.
+        if rate > 262144 {
+            return Err(Unsupported("unsupported sample rate"));
+        }
         let layout = if r.get(1)? != 0 {
             let valid_bits = r.get(5)? + 1;
             if valid_bits > bits {

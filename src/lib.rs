@@ -38,13 +38,21 @@ pub struct Format {
 }
 
 impl Format {
+    /// Check whether this PCM format can be encoded for TAK 2.x decoders.
     pub fn validate(self) -> Result<()> {
-        if !(1..=MAX_CHANNELS).contains(&self.channels)
-            || !matches!(self.bits, 8 | 16 | 24)
-            || !(6000..=262144).contains(&self.rate)
-        {
+        self.validate_channels()?;
+        if !(8000..=192000).contains(&self.rate) {
             return Err(Error::Unsupported(
-                "expected 1 to 6 channels of 8/16/24-bit PCM at 6000..262144 Hz",
+                "expected a sample rate of 8000..192000 Hz",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_channels(self) -> Result<()> {
+        if !(1..=MAX_CHANNELS).contains(&self.channels) || !matches!(self.bits, 8 | 16 | 24) {
+            return Err(Error::Unsupported(
+                "expected 1 to 6 channels of 8/16/24-bit PCM",
             ));
         }
         Ok(())

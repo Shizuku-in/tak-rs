@@ -69,6 +69,19 @@ fn high_compression_recovers_an_inverted_channel_with_a_six_sample_delay() {
 }
 
 #[test]
+fn encoding_rejects_incompatible_sample_rates_before_writing() {
+    for rate in [7999, 192001] {
+        let mut output = Vec::new();
+        let format = Format { rate, ..PCM };
+        assert!(matches!(
+            Encoder::streaming(&mut output, format, 1),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
 fn nonseekable_stream_requires_exact_sample_count() {
     let mut encoder = Encoder::streaming(Vec::new(), PCM, 1).unwrap();
     encoder.write_samples(&[1]).unwrap();
