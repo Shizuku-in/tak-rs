@@ -158,28 +158,52 @@ fn write_coefficients(out: &mut Writer, reflection: &[i32]) {
     }
 }
 
-fn warmup(out: &mut Writer, values: &[i32], rate: u32, level: Compression) {
+fn warmup(out: &mut Writer, values: &[i32], rate: u32) {
     let mut diffs = [0; MAX_ORDER];
     let diffs = &mut diffs[..values.len()];
     diffs.copy_from_slice(values);
     let mut selected = [0; MAX_ORDER];
     let best = best_order(diffs, &mut selected[..values.len()], 2);
     out.put(best as u32, 2);
-    residual::encode(out, &selected[..values.len()], rate, level);
+    residual::encode(out, &selected[..values.len()], rate);
 }
 
-pub fn encode(values: &[i32], rate: u32, level: Compression) -> Writer {
-    let mut out = Writer::default();
-    out.put(0, 3);
-    out.append(&block(values, 0, rate, level));
-    out
+// Searching may discard dozens of alternatives. Only pack residuals for
+// blocks that actually make it into the stream.
+#[derive(Clone, Default)]
+pub struct Block {
+    header: Writer,
+    errors: Vec<i32>,
+    plan: residual::Plan,
 }
 
-fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Writer {
+impl Block {
+    pub fn bit_len(&self) -> usize {
+        self.header.bit_len() + self.plan.bits
+    }
+
+    fn write(&self, out: &mut Writer, values: &[i32]) {
+        out.append(&self.header);
+        let data = if self.errors.is_empty() {
+            values
+        } else {
+            &self.errors
+        };
+        self.plan.write(out, data);
+    }
+}
+
+pub fn analyze(values: &[i32], rate: u32, level: Compression) -> Block {
+    block(values, 0, rate, level)
+}
+
+fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Block {
     let values = &signal[start..];
-    let mut out = Writer::default();
-    out.put(0, 1);
-    residual::encode(&mut out, values, rate, level);
+    let mut out = Block {
+        plan: residual::Plan::new(values, rate),
+        ..Block::default()
+    };
+    out.header.put(0, 1);
     let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
     if values.len() < 64 || peak == 0 {
         return out;
@@ -203,7 +227,7 @@ fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Writer 
     candidate.put(1, 1);
     candidate.put(index as u32, 4);
     let values = if start == 0 {
-        warmup(&mut candidate, &values[..order], rate, level);
+        warmup(&mut candidate, &values[..order], rate);
         values
     } else {
         // Noninitial subframes can reuse the preceding prediction history.
@@ -227,9 +251,13 @@ fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Writer 
     for (error, &sample) in errors.iter_mut().zip(&values[order..]) {
         *error = ((*error >> 10).clamp(-8192, 8191) << shift) - sample;
     }
-    residual::encode(&mut candidate, &errors, rate, level);
-    if candidate.bit_len() < out.bit_len() {
-        candidate
+    let plan = residual::Plan::new(&errors, rate);
+    if candidate.bit_len() + plan.bits < out.bit_len() {
+        Block {
+            header: candidate,
+            errors,
+            plan,
+        }
     } else {
         out
     }
@@ -237,30 +265,37 @@ fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Writer 
 
 // Minimize the actual payload and boundary bits over a small grid of valid
 // cuts. Every nonfinal segment must supply enough history for any LPC order.
-pub fn split(values: &[i32], rate: u32, level: Compression, output: &mut Writer) {
+pub fn write(out: &mut Writer, values: &[i32], rate: u32, level: Compression, full: &Block) {
+    if !split(out, values, rate, level, full.bit_len()) {
+        out.put(0, 3);
+        full.write(out, values);
+    }
+}
+
+fn split(out: &mut Writer, values: &[i32], rate: u32, level: Compression, limit: usize) -> bool {
     const MAX_PARTS: usize = 6;
     let parts = match level {
-        Compression::Fast => return,
+        Compression::Fast => return false,
         Compression::Balanced => 2,
         Compression::High => MAX_PARTS,
     };
     let step = (rate as usize).div_ceil(2048) * 8;
     if values.len() < parts * (MAX_ORDER + step) {
-        return;
+        return false;
     }
     let mut ends = [0; MAX_PARTS + 1];
     for (i, pos) in ends.iter_mut().enumerate().take(parts).skip(1) {
         *pos = (values.len() * i / parts + step / 2) / step * step;
         if *pos / step >= 64 {
-            return;
+            return false;
         }
     }
     ends[parts] = values.len();
     let mut costs = [usize::MAX; MAX_PARTS + 1];
     let mut prev = [0; MAX_PARTS + 1];
-    let mut blocks: [Writer; MAX_PARTS + 1] = std::array::from_fn(|_| Writer::default());
-    costs[0] = 3;
-    costs[parts] = output.bit_len();
+    let mut blocks: [Block; MAX_PARTS + 1] = std::array::from_fn(|_| Block::default());
+    costs[0] = 0;
+    costs[parts] = limit;
     for end in 1..=parts {
         for start in 0..end {
             if (start == 0 && end == parts) || costs[start] >= costs[end] {
@@ -275,23 +310,23 @@ pub fn split(values: &[i32], rate: u32, level: Compression, output: &mut Writer)
             }
         }
     }
-    if costs[parts] < output.bit_len() {
+    if costs[parts] < limit {
         let mut path = Vec::new();
         let mut i = parts;
         while i > 0 {
             path.push(i);
             i = prev[i];
         }
-        let mut out = Writer::default();
         out.put(path.len() as u32 - 1, 3);
         for &i in path[1..].iter().rev() {
             out.put((ends[i] / step) as u32, 6);
         }
         for &i in path.iter().rev() {
-            out.append(&blocks[i]);
+            blocks[i].write(out, &values[ends[prev[i]]..ends[i]]);
         }
-        *output = out;
+        return true;
     }
+    false
 }
 
 pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Result<()> {
@@ -356,10 +391,10 @@ mod tests {
                 (i * i % period - 7) * 123
             })
             .collect();
-        let mut code = encode(&signal, 44100, Compression::Balanced);
-        let original = code.bit_len();
-        split(&signal, 44100, Compression::Balanced, &mut code);
-        assert!(code.bit_len() < original);
+        let full = analyze(&signal, 44100, Compression::Balanced);
+        let mut code = Writer::default();
+        write(&mut code, &signal, 44100, Compression::Balanced, &full);
+        assert!(code.bit_len() < full.bit_len() + 3);
         let mut bytes = Vec::new();
         code.finish(&mut bytes);
         let mut input = std::io::BufReader::new(bytes.as_slice());
@@ -377,9 +412,12 @@ mod tests {
         let values = period.repeat(128);
         let mut direct = Writer::default();
         direct.put(0, 1);
-        residual::encode(&mut direct, &values, 48000, Compression::Balanced);
+        residual::encode(&mut direct, &values, 48000);
 
-        let encoded = encode(&values, 48000, Compression::Balanced);
+        let full = analyze(&values, 48000, Compression::Balanced);
+        let mut encoded = Writer::default();
+        encoded.put(0, 3);
+        full.write(&mut encoded, &values);
         assert!(encoded.bit_len() < 3 + direct.bit_len());
 
         let mut bytes = Vec::new();

@@ -110,11 +110,11 @@ pub fn best_order(values: &mut [i32], selected: &mut [i32], limit: usize) -> usi
 #[derive(Clone, Default)]
 struct Coded {
     order: usize,
-    data: Writer,
+    data: predict::Block,
 }
 
 impl Coded {
-    fn keep(&mut self, order: usize, data: &Writer) {
+    fn keep(&mut self, order: usize, data: &predict::Block) {
         if self.data.bit_len() == 0 || self.data.bit_len() > data.bit_len() {
             self.order = order;
             self.data.clone_from(data);
@@ -133,10 +133,10 @@ fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
     let mut joint = None;
     let mut score = usize::MAX;
     for order in 0..=3 {
-        let mut trial = [Writer::default(), Writer::default()];
+        let mut trial = [predict::Block::default(), predict::Block::default()];
         for (i, plane) in planes.iter_mut().enumerate() {
             difference(plane, order);
-            trial[i] = predict::encode(&plane[1..], rate, Compression::High);
+            trial[i] = predict::analyze(&plane[1..], rate, Compression::High);
             coded[i].keep(order, &trial[i]);
         }
         if planes.len() != 2 {
@@ -147,7 +147,7 @@ fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
                 let x = &planes[source][1..];
                 let y = &planes[1 - source][1..];
                 for filter in stereo::filters(source, x, y) {
-                    let other = predict::encode(&filter.errors, rate, Compression::High);
+                    let other = predict::analyze(&filter.errors, rate, Compression::High);
                     let cost = trial[source].bit_len() + other.bit_len() + filter.header.bit_len();
                     if cost < score {
                         let mut pair = [trial[source].clone(), other];
@@ -167,8 +167,8 @@ fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
             side.push(r - l);
             mid.push(l + ((r - l) >> 1));
         }
-        let side = predict::encode(&side, rate, Compression::High);
-        let mid = predict::encode(&mid, rate, Compression::High);
+        let side = predict::analyze(&side, rate, Compression::High);
+        let mid = predict::analyze(&mid, rate, Compression::High);
         let [left, right] = trial;
         let (mode, main) = [(1, left), (2, right), (3, mid)]
             .into_iter()
@@ -263,17 +263,22 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
             }
         };
         for c in 0..channels {
-            coded[c].data = predict::encode(&planes[c][1..], format.rate, level);
+            coded[c].data = predict::analyze(&planes[c][1..], format.rate, level);
         }
         Pair::Simple(mode)
     };
     for c in 0..channels {
-        predict::split(&planes[c][1..], format.rate, level, &mut coded[c].data);
         let shift = shifts[c];
         out.put_shift(shift);
         out.put(planes[c][0] as u32, format.bits - shift);
         out.put(coded[c].order as u32, 2);
-        out.append(&coded[c].data);
+        predict::write(
+            &mut out,
+            &planes[c][1..],
+            format.rate,
+            level,
+            &coded[c].data,
+        );
     }
     if channels == 2 {
         match mode {

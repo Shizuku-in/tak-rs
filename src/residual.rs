@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::{Compression, Error::InvalidData};
+use crate::Error::InvalidData;
 use crate::{
     Result,
     bits::{Reader, Writer},
@@ -16,16 +16,15 @@ struct Book {
     group: u32,
 }
 
-fn escape_width(n: u32) -> u32 {
-    if n == 0 {
-        0
-    } else {
-        (32 - (n - 1).leading_zeros()).max(1)
+const fn escape_width(n: u32) -> u32 {
+    match n {
+        0 | 1 => n,
+        _ => 32 - (n - 1).leading_zeros(),
     }
 }
 
 impl Book {
-    fn new(mode: u32) -> Result<Self> {
+    const fn new(mode: u32) -> Option<Self> {
         let (width, short, group) = match mode {
             1 => (1, 1, 1),
             2 => (2, 3, 1),
@@ -36,9 +35,9 @@ impl Book {
                 let (s, g) = if mode % 2 == 1 { (11, 4) } else { (6, 6) };
                 (4 + shift, s << shift, g << shift)
             }
-            _ => return Err(InvalidData("invalid residual mode")),
+            _ => return None,
         };
-        Ok(Self {
+        Some(Self {
             width,
             short,
             group,
@@ -75,23 +74,19 @@ impl Book {
         }
     }
 
-    fn cost(self, values: &[i32]) -> u32 {
-        let mut bits = values.len() as u32 * self.width;
+    const fn cost(self, x: u32) -> u32 {
+        let bits = self.width + (x >= self.short) as u32;
         let tail = (2 << self.width) - self.group - self.short;
-        for &v in values {
-            let x = zigzag(v);
-            bits += u32::from(x >= self.short);
-            if x >= tail {
-                let q = (x - tail) / self.group;
-                bits += if q < 9 {
-                    q + 1
-                } else {
-                    let width = escape_width(q - 9);
-                    12 + width + 5 * u32::from(width >= 7)
-                };
-            }
+        if x < tail {
+            return bits;
         }
-        bits
+        let q = (x - tail) / self.group;
+        if q < 9 {
+            bits + q + 1
+        } else {
+            let width = escape_width(q - 9);
+            bits + 12 + width + 5 * (width >= 7) as u32
+        }
     }
 
     fn decode(self, input: &mut Reader<impl Read>) -> Result<i32> {
@@ -145,68 +140,197 @@ fn block_len(rate: u32) -> usize {
     ((rate as usize).div_ceil(2048) * 4) << shift
 }
 
-fn choose(values: &[i32], level: Compression) -> u32 {
+// Pack the lengths for four adjacent codebooks into independent 16-bit
+// sums. Even the last, extended partition holds fewer than 576 values.
+const fn lengths(first: u32, x: u32) -> u64 {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < 4 {
+        bits |= (Book::new(first + i).unwrap().cost(x) as u64) << (16 * i);
+        i += 1;
+    }
+    bits
+}
+
+const COSTS: [[u64; 128]; 6] = {
+    let mut table = [[0; 128]; 6];
+    let mut i = 0;
+    while i < table.len() {
+        let mut x = 0;
+        while x < table[i].len() {
+            table[i][x] = lengths(i as u32 + 1, x as u32);
+            x += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
+fn costs(values: &[i32]) -> (u32, [u32; 4]) {
     let sum: u64 = values.iter().map(|&v| u64::from(zigzag(v))).sum();
     if sum == 0 {
-        return 0;
+        return (
+            0,
+            [
+                0,
+                values.len() as u32,
+                2 * values.len() as u32,
+                3 * values.len() as u32,
+            ],
+        );
     }
+    let (first, bits, outliers) = trial(values, sum, 1);
+    // Isolated spikes can dominate the mean while most values are tiny.
+    // Compare a second set of modes, still charging for every escape.
+    if first > 1 && outliers > sum / 2 {
+        // Modes 1 and 2 have a unit tail step, so a spike in a high-order
+        // difference can exceed the 29-bit escape limit.
+        let min_mode = if outliers >= 1 << 29 { 3 } else { 1 };
+        let (alt, costs, _) = trial(values, sum - outliers, min_mode);
+        if costs[best(&costs)] < bits[best(&bits)] {
+            return (alt, costs);
+        }
+    }
+    (first, bits)
+}
+
+fn trial(values: &[i32], sum: u64, min_mode: u32) -> (u32, [u32; 4], u64) {
     let mean = (sum / values.len() as u64).max(1) as u32;
     let k = mean.ilog2();
-    let estimate = (2 * k + u32::from(mean > (1 << k) + (1 << k) / 3))
-        .saturating_sub(1)
-        .clamp(1, 50);
-    if level == Compression::Fast {
-        return estimate;
+    let first = (2 * k + u32::from(mean > (1 << k) + (1 << k) / 3))
+        .saturating_sub(2)
+        .clamp(min_mode, 47);
+    // Above mode 6, advancing two modes always adds a low data bit.
+    let shift = first.saturating_sub(5) / 2;
+    let base = first - 2 * shift;
+    let table = &COSTS[(base - 1) as usize];
+    let mut sums = 0u64;
+    let mut outliers = 0;
+    for &v in values {
+        let x = zigzag(v) >> shift;
+        sums += if let Some(&cost) = table.get(x as usize) {
+            cost
+        } else {
+            outliers += u64::from(zigzag(v));
+            lengths(base, x)
+        };
     }
-    (estimate.saturating_sub(2).max(1)..=(estimate + 2).min(50))
-        .min_by_key(|&mode| Book::new(mode).unwrap().cost(values))
-        .unwrap()
+    let low = shift * values.len() as u32;
+    let bits = std::array::from_fn(|i| low + u32::from((sums >> (16 * i)) as u16));
+    (first, bits, outliers)
 }
 
-fn write_change(out: &mut Writer, prev: u32, mode: u32) {
+fn change(prev: u32, mode: u32) -> (u32, u32) {
     let diff = mode as i32 - prev as i32;
     match diff {
-        0 => out.put(1, 1),
-        -1 => out.put(2, 2),
-        1 => out.put(4, 3),
+        0 => (1, 1),
+        -1 => (2, 2),
+        1 => (4, 3),
         -4..=-2 | 2..=4 => {
-            out.put(1 << (diff.unsigned_abs() + 1), diff.unsigned_abs() + 2);
-            out.put(u32::from(diff < 0), 1);
+            let n = diff.unsigned_abs();
+            ((1 + 2 * u32::from(diff < 0)) << (n + 1), n + 3)
         }
-        _ => out.put(mode << 6, 12),
+        _ => (mode << 6, 12),
     }
 }
 
-pub fn encode(out: &mut Writer, values: &[i32], rate: u32, level: Compression) {
-    let block = block_len(rate);
-    let count = ((values.len() + block / 2) / block).max(1);
-    let mut modes = [0; 128];
-    let range = |i: usize| {
-        i * block..if i + 1 == count {
-            values.len()
+#[derive(Clone, Default)]
+pub struct Plan {
+    modes: Vec<u8>,
+    block: usize,
+    pub bits: usize,
+}
+
+fn best(costs: &[u32; 4]) -> usize {
+    (0..4).min_by_key(|&i| costs[i]).unwrap()
+}
+
+impl Plan {
+    pub fn new(values: &[i32], rate: u32) -> Self {
+        let block = block_len(rate);
+        let count = ((values.len() + block / 2) / block).max(1);
+        let mut modes = Vec::with_capacity(count);
+        let (first, mut total) = costs(if count == 1 { values } else { &values[..block] });
+        modes.push(first as u8);
+        let mut fixed = total;
+        let mut prev = first;
+        let mut path = [[0u8; 4]; 128];
+        for (i, row) in path[..count].iter_mut().enumerate().skip(1) {
+            let end = if i + 1 == count {
+                values.len()
+            } else {
+                (i + 1) * block
+            };
+            let (first, sizes) = costs(&values[i * block..end]);
+            modes.push(first as u8);
+            // One mode for the entire subframe needs no change codes.
+            fixed = std::array::from_fn(|i| {
+                let index = (first + i as u32).wrapping_sub(prev) as usize;
+                fixed
+                    .get(index)
+                    .copied()
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(sizes[i])
+            });
+            let mut next = sizes;
+            for (j, n) in next.iter_mut().enumerate() {
+                let mode = first + j as u32;
+                let cost = |k: usize| total[k] + change(prev + k as u32, mode).1;
+                let k = (0..4).min_by_key(|&k| cost(k)).unwrap();
+                *n += cost(k);
+                row[j] = k as u8;
+            }
+            total = next;
+            prev = first;
+        }
+        let single = best(&fixed);
+        let mut index = best(&total);
+        let bits = if fixed[single] <= total[index] {
+            modes.truncate(1);
+            modes[0] = prev as u8 + single as u8;
+            fixed[single]
         } else {
-            (i + 1) * block
+            let bits = total[index];
+            for (m, row) in modes.iter_mut().zip(&path).rev() {
+                *m += index as u8;
+                index = row[index] as usize;
+            }
+            bits
+        };
+        Self {
+            modes,
+            block,
+            bits: 7 + bits as usize,
         }
-    };
-    for (i, mode) in modes[..count].iter_mut().enumerate() {
-        *mode = choose(&values[range(i)], level);
     }
-    let split = modes[..count].iter().any(|&m| m != modes[0]);
-    out.put(u32::from(split), 1);
-    out.put(modes[0], 6);
-    if split {
-        for pair in modes[..count].windows(2) {
-            write_change(out, pair[0], pair[1]);
+
+    pub fn write(&self, out: &mut Writer, values: &[i32]) {
+        let before = out.bit_len();
+        out.put(u32::from(self.modes.len() > 1), 1);
+        out.put(self.modes[0] as u32, 6);
+        for pair in self.modes.windows(2) {
+            let (value, width) = change(pair[0] as u32, pair[1] as u32);
+            out.put(value, width);
         }
-    }
-    for (i, &mode) in modes[..count].iter().enumerate() {
-        if mode != 0 {
-            let book = Book::new(mode).unwrap();
-            for &v in &values[range(i)] {
-                book.encode(out, zigzag(v));
+        for (i, &mode) in self.modes.iter().enumerate() {
+            if mode != 0 {
+                let end = if i + 1 == self.modes.len() {
+                    values.len()
+                } else {
+                    (i + 1) * self.block
+                };
+                let book = Book::new(mode as u32).unwrap();
+                for &v in &values[i * self.block..end] {
+                    book.encode(out, zigzag(v));
+                }
             }
         }
+        debug_assert_eq!(out.bit_len() - before, self.bits);
     }
+}
+
+pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
+    Plan::new(values, rate).write(out, values);
 }
 
 fn next_mode(input: &mut Reader<impl Read>, prev: u32) -> Result<u32> {
@@ -258,7 +382,7 @@ pub fn decode(input: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> R
         if mode == 0 {
             chunk.fill(0);
         } else {
-            let book = Book::new(mode)?;
+            let book = Book::new(mode).ok_or(InvalidData("invalid residual mode"))?;
             for v in chunk {
                 *v = book.decode(input)?;
             }
@@ -266,4 +390,50 @@ pub fn decode(input: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> R
         remaining = rest;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(values: &[i32], rate: u32) -> usize {
+        let plan = Plan::new(values, rate);
+        let mut writer = Writer::default();
+        plan.write(&mut writer, values);
+        assert_eq!(writer.bit_len(), plan.bits);
+        let mut bytes = Vec::new();
+        writer.finish(&mut bytes);
+        let mut src = std::io::BufReader::new(bytes.as_slice());
+        let mut reader = Reader::new(&mut src);
+        let mut decoded = vec![0; values.len()];
+        decode(&mut reader, &mut decoded, rate).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded, values);
+        plan.bits
+    }
+
+    #[test]
+    fn sparse_warmup_differences_use_short_codes_with_valid_escapes() {
+        let mut values = [0; 88];
+        // Two warmup differences of a third-order 24-bit side channel.
+        values[13] = (1 << 29) - 64;
+        assert!(round_trip(&values, 44100) < 4 * values.len());
+    }
+
+    #[test]
+    fn estimated_lengths_include_escapes_and_mode_changes() {
+        let mut values = vec![0; 176];
+        for bits in 1..=27 {
+            let peak = (1 << bits) - 1;
+            values.extend((0..88).map(|i| match i {
+                0 => peak,
+                1 => -peak,
+                _ => (i * 173 - 7249) & peak,
+            }));
+        }
+        values.extend([0; 37]);
+        for rate in [8000, 44100, 192000] {
+            round_trip(&values, rate);
+        }
+    }
 }
