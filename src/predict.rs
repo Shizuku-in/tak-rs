@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use crate::Error::InvalidData;
 use crate::frame::integrate;
 use crate::{
     Result,
     bits::{Reader, Writer},
     residual,
 };
+use std::io::Read;
 
-fn shift(r: &mut Reader) -> Result<u32> {
+fn shift(r: &mut Reader<impl Read>) -> Result<u32> {
     Ok(if r.get(1)? != 0 { 1 + r.get(4)? } else { 0 })
 }
 
-fn coefficients(r: &mut Reader, order: usize) -> Result<(Vec<i32>, u32)> {
+fn coefficients(r: &mut Reader<impl Read>, order: usize) -> Result<(Vec<i32>, u32)> {
     let precision = r.get(1)? + 5;
     let reduction = if r.get(1)? == 0 { 0 } else { r.get(3)? + 1 };
     if reduction > 7 {
-        return Err("invalid predictor precision");
+        return Err(InvalidData("invalid predictor precision"));
     }
     let mut reflection = vec![0; order];
     let mut width = precision + 1;
@@ -186,7 +188,7 @@ pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
     }
 }
 
-pub fn subframes(r: &mut Reader, values: &mut [i32], rate: u32) -> Result<()> {
+pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Result<()> {
     let scale = (rate as usize).div_ceil(2048) * 4;
     let n = 1 + r.get(3)? as usize;
     let mut ends = [values.len(); 8];
@@ -197,27 +199,27 @@ pub fn subframes(r: &mut Reader, values: &mut [i32], rate: u32) -> Result<()> {
     let mut previous = 0;
     for &end in &ends[..n] {
         if end <= start || end > values.len() {
-            return Err("invalid subframe boundary");
+            return Err(InvalidData("invalid subframe boundary"));
         }
         if r.get(1)? == 0 {
             residual::decode(r, &mut values[start..end], rate)?;
         } else {
             let order = *ORDERS
                 .get(r.get(4)? as usize)
-                .ok_or("invalid filter order")?;
+                .ok_or(InvalidData("invalid filter order"))?;
             let mut first = start;
             if start != 0 && r.get(1)? != 0 {
                 if previous < order {
-                    return Err("insufficient predictor history");
+                    return Err(InvalidData("insufficient predictor history"));
                 }
             } else {
                 first += order;
                 if first >= end {
-                    return Err("predictor exceeds subframe");
+                    return Err(InvalidData("predictor exceeds subframe"));
                 }
                 let warmup = r.get(2)? as usize;
                 if warmup > 2 {
-                    return Err("invalid predictor warmup");
+                    return Err(InvalidData("invalid predictor warmup"));
                 }
                 residual::decode(r, &mut values[start..first], rate)?;
                 integrate(&mut values[start..first], warmup);
@@ -236,7 +238,7 @@ pub fn subframes(r: &mut Reader, values: &mut [i32], rate: u32) -> Result<()> {
     Ok(())
 }
 
-fn stereo_block(r: &mut Reader, left: &mut [i32], right: &mut [i32]) -> Result<()> {
+fn stereo_block(r: &mut Reader<impl Read>, left: &mut [i32], right: &mut [i32]) -> Result<()> {
     let mode = r.get(3)?;
     if mode < 4 {
         for (l, r) in left.iter_mut().zip(right) {
@@ -267,7 +269,7 @@ fn stereo_block(r: &mut Reader, left: &mut [i32], right: &mut [i32]) -> Result<(
     } else {
         let order = 8 << r.get(1)?;
         if source.len() < order {
-            return Err("short stereo subframe");
+            return Err(InvalidData("short stereo subframe"));
         }
         let prefix = r.get(1)? != 0;
         let suffix = r.get(1)? != 0;
@@ -292,13 +294,13 @@ fn stereo_block(r: &mut Reader, left: &mut [i32], right: &mut [i32]) -> Result<(
     Ok(())
 }
 
-pub fn stereo(r: &mut Reader, planes: &mut [Vec<i32>; 2], rate: u32) -> Result<()> {
+pub fn stereo(r: &mut Reader<impl Read>, planes: &mut [Vec<i32>; 2], rate: u32) -> Result<()> {
     let [left, right] = planes;
     let mut start = 1;
     if r.get(1)? != 0 {
         let end = 1 + r.get(6)? as usize * (rate as usize).div_ceil(2048) * 8;
         if end <= 1 || end >= left.len() {
-            return Err("invalid stereo boundary");
+            return Err(InvalidData("invalid stereo boundary"));
         }
         stereo_block(r, &mut left[1..end], &mut right[1..end])?;
         start = end;
@@ -326,13 +328,14 @@ mod tests {
 
         let mut bytes = Vec::new();
         encoded.finish(&mut bytes);
-        let mut reader = Reader::new(&bytes);
-        let mut header = reader;
+        let mut input = std::io::BufReader::new(bytes.as_slice());
+        let mut header = Reader::new(&mut input);
         assert_eq!(header.get(4).unwrap(), 8); // One subframe, LPC enabled.
         assert_eq!(ORDERS[header.get(4).unwrap() as usize], 32);
+        let mut reader = Reader::new(&mut input);
         let mut decoded = vec![0; values.len()];
         subframes(&mut reader, &mut decoded, 48000).unwrap();
-        assert!(reader.finish().unwrap().is_empty());
+        assert_eq!(reader.finish().unwrap(), bytes.len() as u64);
         assert_eq!(decoded, values);
     }
 }

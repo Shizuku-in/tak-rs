@@ -1,90 +1,271 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use tak::{Audio, Result};
-pub(crate) fn read_wave(data: &[u8]) -> Result<Audio> {
-    if !data.starts_with(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
-        return Err("expected RIFF/WAVE");
-    }
-    let size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
-    let mut chunks = data[8..].get(4..size).ok_or("invalid RIFF size")?;
-    let mut format = None;
-    while !chunks.is_empty() {
-        let (header, rest) = chunks.split_at_checked(8).ok_or("incomplete WAV header")?;
-        let len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-        let (payload, tail) = rest.split_at_checked(len).ok_or("truncated WAV chunk")?;
-        match &header[..4] {
-            b"fmt " => {
-                if len < 16 || !payload.starts_with(&[1, 0]) {
-                    return Err("expected integer PCM WAV");
-                }
-                let channels = u16::from_le_bytes(payload[2..4].try_into().unwrap()) as usize;
-                let rate = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-                let bits = u16::from_le_bytes(payload[14..16].try_into().unwrap()) as u32;
-                if !matches!(bits, 16 | 24)
-                    || !matches!(channels, 1 | 2)
-                    || u16::from_le_bytes([payload[12], payload[13]]) as usize
-                        != channels * bits as usize / 8
-                {
-                    return Err("expected 16/24-bit mono or stereo PCM");
-                }
-                format = Some((channels, rate, bits));
-            }
-            b"data" => {
-                let (channels, rate, bits) = format.ok_or("missing WAV format")?;
-                let width = bits as usize / 8;
-                if !len.is_multiple_of(width * channels) {
-                    return Err("partial PCM sample");
-                }
-                let samples = payload
-                    .chunks_exact(width)
-                    .map(|bytes| {
-                        let mut word = [0; 4];
-                        word[4 - width..].copy_from_slice(bytes);
-                        i32::from_le_bytes(word) >> (32 - bits)
-                    })
-                    .collect();
-                return Ok(Audio {
-                    channels,
-                    rate,
-                    bits,
-                    samples,
-                });
-            }
-            _ => {}
-        }
-        chunks = tail.get(len % 2..).ok_or("missing WAV padding")?;
-    }
-    Err("missing WAV data")
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use tak::{
+    Decoder, Encoder,
+    Error::{InvalidData, InvalidInput, Unsupported},
+    Format, Result, WaveMetadata,
+};
+
+const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+
+fn u16le(p: &[u8]) -> u16 {
+    u16::from_le_bytes(p[..2].try_into().unwrap())
 }
 
-pub(crate) fn write_wave(audio: Audio) -> Result<Vec<u8>> {
-    let width = audio.bits as usize / 8;
-    let align = (width * audio.channels) as u16;
-    let len = audio
-        .samples
-        .len()
-        .checked_mul(width)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or("WAV too large")?;
-    let size = 36u32
-        .checked_add(len)
-        .and_then(|n| n.checked_add(len % 2))
-        .ok_or("WAV too large")?;
-    let mut out = b"RIFF".to_vec();
-    out.extend(size.to_le_bytes());
-    out.extend(b"WAVEfmt \x10\0\0\0\x01\0");
-    out.extend((audio.channels as u16).to_le_bytes());
-    out.extend(audio.rate.to_le_bytes());
-    out.extend((audio.rate * u32::from(align)).to_le_bytes());
-    out.extend(align.to_le_bytes());
-    out.extend((audio.bits as u16).to_le_bytes());
+fn u32le(p: &[u8]) -> u32 {
+    u32::from_le_bytes(p[..4].try_into().unwrap())
+}
+
+fn u64le(p: &[u8]) -> u64 {
+    u64::from_le_bytes(p[..8].try_into().unwrap())
+}
+
+fn align(f: Format) -> u64 {
+    f.channels as u64 * u64::from(f.bits / 8)
+}
+
+fn parse_format(p: &[u8]) -> Result<Format> {
+    if p.len() < 16 {
+        return Err(InvalidData("short WAV format"));
+    }
+    let format = Format {
+        channels: usize::from(u16le(&p[2..])),
+        rate: u32le(&p[4..]),
+        bits: u32::from(u16le(&p[14..])),
+    };
+    match u16le(p) {
+        1 => {}
+        0xfffe if p.len() >= 40 && u16le(&p[16..]) >= 22 && p[24..40] == PCM_GUID => {
+            let valid = u32::from(u16le(&p[18..]));
+            if valid > format.bits {
+                return Err(InvalidData("invalid WAV bit depth"));
+            }
+        }
+        _ => return Err(Unsupported("expected integer PCM WAV")),
+    }
+    format.validate()?;
+    if u64::from(u16le(&p[12..])) != align(format) {
+        return Err(InvalidData("invalid PCM block alignment"));
+    }
+    Ok(format)
+}
+
+pub struct Header {
+    pub format: Format,
+    pub samples: Option<u64>,
+    head: u64,
+    tail: Option<u64>,
+}
+
+impl Header {
+    pub fn read(input: &mut impl Read, ignore_size: bool) -> Result<Self> {
+        let mut h = [0; 12];
+        input.read_exact(&mut h)?;
+        let rf64 = &h[..4] == b"RF64";
+        if (!rf64 && &h[..4] != b"RIFF") || &h[8..] != b"WAVE" {
+            return Err(InvalidData("expected RIFF/WAVE or RF64"));
+        }
+        let size = u32le(&h[4..]);
+        let mut end = (!ignore_size && size != u32::MAX).then_some(u64::from(size) + 8);
+        let mut data_size = None;
+        let mut format = None;
+        let mut pos = 12u64;
+        loop {
+            let mut chunk = [0; 8];
+            input.read_exact(&mut chunk)?;
+            pos += 8;
+            let len = u32le(&chunk[4..]);
+            if &chunk[..4] == b"data" {
+                let format = format.ok_or(InvalidData("missing WAV format"))?;
+                let len = if ignore_size {
+                    None
+                } else if len != u32::MAX {
+                    Some(u64::from(len))
+                } else if rf64 {
+                    Some(data_size.ok_or(InvalidData("missing RF64 sizes"))?)
+                } else {
+                    end.map(|n| n.saturating_sub(pos))
+                };
+                if len.is_some_and(|n| !n.is_multiple_of(align(format))) {
+                    return Err(InvalidData("partial PCM sample"));
+                }
+                let tail = match (end, len) {
+                    (Some(end), Some(len)) => Some(
+                        end.checked_sub(pos)
+                            .and_then(|n| n.checked_sub(len))
+                            .ok_or(InvalidData("WAV data exceeds RIFF size"))?,
+                    ),
+                    _ => None,
+                };
+                return Ok(Self {
+                    format,
+                    samples: len.map(|n| n / align(format)),
+                    head: pos,
+                    tail,
+                });
+            }
+
+            let padded = u64::from(len) + u64::from(len & 1);
+            pos += padded;
+            if end.is_some_and(|n| pos > n) {
+                return Err(InvalidData("invalid RIFF size"));
+            }
+            let mut bytes = [0; 40];
+            let n = bytes.len().min(len as usize);
+            input.read_exact(&mut bytes[..n])?;
+            match &chunk[..4] {
+                b"fmt " => format = Some(parse_format(&bytes[..n])?),
+                b"ds64" if rf64 && !ignore_size && n >= 28 => {
+                    end = Some(
+                        u64le(&bytes)
+                            .checked_add(8)
+                            .ok_or(InvalidData("invalid RF64 size"))?,
+                    );
+                    data_size = Some(u64le(&bytes[8..]));
+                }
+                _ => {}
+            }
+            let skip = padded - n as u64;
+            if io::copy(&mut input.take(skip), &mut io::sink())? != skip {
+                return Err(InvalidData("truncated WAV chunk"));
+            }
+        }
+    }
+
+    pub fn metadata(&self, input: &mut (impl Read + Seek)) -> Result<Option<WaveMetadata>> {
+        let (Some(samples), Some(tail)) = (self.samples, self.tail) else {
+            return Ok(None);
+        };
+        if self.head.saturating_add(tail) > WaveMetadata::MAX_SIZE as u64 {
+            return Err(InvalidInput(
+                "WAV metadata exceeds 1 MiB, use --no-wave to discard it",
+            ));
+        }
+        let mut wave = WaveMetadata {
+            head: vec![0; self.head as usize],
+            tail: vec![0; tail as usize],
+        };
+        if tail != 0 {
+            input.seek(SeekFrom::Start(self.head + samples * align(self.format)))?;
+            input.read_exact(&mut wave.tail)?;
+        }
+        input.rewind()?;
+        input.read_exact(&mut wave.head)?;
+        Ok(Some(wave))
+    }
+
+    pub fn encode(&self, input: &mut impl Read, mut encoder: Encoder<impl Write>) -> Result<()> {
+        let width = self.format.bits as usize / 8;
+        let stride = align(self.format);
+        let mut left = self.samples.map(|n| n * stride);
+        let mut bytes = Vec::new();
+        let mut samples = Vec::new();
+        loop {
+            let size = left.unwrap_or(u64::MAX).min(4096 * stride);
+            if size == 0 {
+                break;
+            }
+            bytes.clear();
+            let n = input.take(size).read_to_end(&mut bytes)? as u64;
+            if let Some(rest) = &mut left {
+                if n != size {
+                    return Err(InvalidData("truncated WAV data"));
+                }
+                *rest -= n;
+            }
+            if n == 0 {
+                break;
+            }
+            if !n.is_multiple_of(stride) {
+                return Err(InvalidData("partial PCM sample"));
+            }
+            samples.clear();
+            samples.extend(bytes.chunks_exact(width).map(|s| match *s {
+                [a] => i32::from(a) - 128,
+                [a, b] => i32::from(i16::from_le_bytes([a, b])),
+                [a, b, c] => i32::from_le_bytes([0, a, b, c]) >> 8,
+                _ => unreachable!(),
+            }));
+            encoder.write_samples(&samples)?;
+        }
+        encoder.finish()?;
+        Ok(())
+    }
+}
+
+fn wave_header(format: Format, count: Option<u64>, force_rf64: bool) -> Vec<u8> {
+    let stride = align(format) as u16;
+    let len = count.unwrap_or(0) * u64::from(stride);
+    let size = 36 + len + (len & 1);
+    let rf64 = force_rf64 || size >= u64::from(u32::MAX);
+    let unknown = rf64 || count.is_none();
+    let mut out = Vec::new();
+    out.extend(if rf64 { b"RF64" } else { b"RIFF" });
+    out.extend(if unknown { u32::MAX } else { size as u32 }.to_le_bytes());
+    out.extend(b"WAVE");
+    if rf64 {
+        out.extend(b"ds64\x1c\0\0\0");
+        out.extend((size + 36).to_le_bytes());
+        out.extend(len.to_le_bytes());
+        out.extend(count.unwrap_or(0).to_le_bytes());
+        out.extend([0; 4]);
+    }
+    out.extend(b"fmt \x10\0\0\0\x01\0");
+    out.extend((format.channels as u16).to_le_bytes());
+    out.extend(format.rate.to_le_bytes());
+    out.extend((format.rate * u32::from(stride)).to_le_bytes());
+    out.extend(stride.to_le_bytes());
+    out.extend((format.bits as u16).to_le_bytes());
     out.extend(b"data");
-    out.extend(len.to_le_bytes());
-    for sample in audio.samples {
-        out.extend(&sample.to_le_bytes()[..width]);
+    out.extend(if unknown { u32::MAX } else { len as u32 }.to_le_bytes());
+    out
+}
+
+pub fn decode(
+    mut decoder: Decoder<impl Read>,
+    out: &mut impl Write,
+    restore: bool,
+    file: bool,
+) -> Result<Option<Vec<u8>>> {
+    let info = decoder.info();
+    let format = info.format;
+    let width = format.bits as usize / 8;
+    let wave = decoder.metadata().wave.as_ref().filter(|_| restore);
+    let patch = file && info.total_samples.is_none() && wave.is_none();
+    if let Some(meta) = wave {
+        let header = Header::read(&mut meta.head.as_slice(), false)?;
+        if header.format != format
+            || header.samples != info.total_samples
+            || header.head != meta.head.len() as u64
+            || header.tail != Some(meta.tail.len() as u64)
+        {
+            return Err(InvalidData(
+                "inconsistent WAV metadata, use --no-wave to discard it",
+            ));
+        }
+        out.write_all(&meta.head)?;
+    } else {
+        out.write_all(&wave_header(format, info.total_samples, patch))?;
     }
-    if len % 2 == 1 {
-        out.push(0);
+    let mut bytes = Vec::with_capacity(info.frame_samples() * format.channels * width);
+    while let Some(frame) = decoder.next_frame()? {
+        bytes.clear();
+        for &x in frame {
+            if width == 1 {
+                bytes.push((x + 128) as u8);
+            } else {
+                bytes.extend_from_slice(&x.to_le_bytes()[..width]);
+            }
+        }
+        out.write_all(&bytes)?;
     }
-    Ok(out)
+    let count = decoder.position();
+    if let Some(meta) = decoder.metadata().wave.as_ref().filter(|_| restore) {
+        out.write_all(&meta.tail)?;
+    } else if count * align(format) % 2 == 1 {
+        out.write_all(&[0])?;
+    }
+    out.flush()?;
+    Ok(patch.then(|| wave_header(format, Some(count), true)))
 }

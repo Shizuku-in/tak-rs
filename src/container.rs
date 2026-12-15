@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use crate::{
+    Error::{CrcMismatch, InvalidData, InvalidInput, Unsupported},
+    Format, Result,
+    bits::{Reader, Writer, crc24},
+};
+use std::io::{self, BufReader, Read};
+
+pub(crate) const MAX_SAMPLES: u64 = (1 << 35) - 1;
+pub(crate) const INDEX_MASK: u32 = (1 << 21) - 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub codec: u32,
+    pub format: Format,
+    /// Samples per channel. Some streaming inputs omit this value.
+    pub total_samples: Option<u64>,
+    size: u32,
+}
+
+impl StreamInfo {
+    pub(crate) fn new(format: Format, total_samples: Option<u64>) -> Result<Self> {
+        format.validate()?;
+        if total_samples.is_some_and(|n| !(1..=MAX_SAMPLES).contains(&n)) {
+            return Err(InvalidInput("invalid sample count"));
+        }
+        Ok(Self {
+            codec: 2,
+            format,
+            total_samples,
+            size: if format.rate < 44100 { 0 } else { 4 },
+        })
+    }
+
+    /// Samples per channel in a full frame.
+    pub fn frame_samples(self) -> usize {
+        match self.size {
+            0..=3 => self.format.rate as usize * [3, 4, 6, 8][self.size as usize] / 32,
+            _ => [4096, 8192, 16384, 512, 1024, 2048][self.size as usize - 4],
+        }
+    }
+
+    pub(crate) fn write(self, w: &mut Writer) {
+        let count = self.total_samples.unwrap_or(0);
+        w.put(self.codec, 6);
+        w.put(0, 4);
+        w.put(self.size, 4);
+        w.put(count as u32, 24);
+        w.put((count >> 24) as u32, 11);
+        w.put(0, 3);
+        w.put(self.format.rate - 6000, 18);
+        w.put(self.format.bits - 8, 5);
+        w.put(self.format.channels as u32 - 1, 4);
+        w.put(0, 1);
+    }
+
+    fn read(r: &mut Reader<impl Read>) -> Result<Self> {
+        let codec = r.get(6)?;
+        if !matches!(codec, 0 | 2) {
+            return Err(Unsupported("unsupported TAK codec"));
+        }
+        r.get(4)?;
+        let size = r.get(4)?;
+        let count = u64::from(r.get(24)?) | (u64::from(r.get(11)?) << 24);
+        if r.get(3)? != 0 {
+            return Err(Unsupported("unsupported sample type"));
+        }
+        let rate = r.get(18)? + 6000;
+        let bits = r.get(5)? + 8;
+        let channels = r.get(4)? as usize + 1;
+        if r.get(1)? != 0 {
+            if r.get(5)? + 1 != bits {
+                return Err(Unsupported("unsupported valid bit depth"));
+            }
+            if r.get(1)? != 0 {
+                for _ in 0..channels {
+                    r.get(6)?;
+                }
+            }
+        }
+        let format = Format {
+            rate,
+            bits,
+            channels,
+        };
+        format.validate()?;
+        let info = Self {
+            codec,
+            format,
+            total_samples: (count != 0).then_some(count),
+            size,
+        };
+        if size > 9 || info.frame_samples() > 16384 {
+            return Err(InvalidData("invalid frame size"));
+        }
+        Ok(info)
+    }
+}
+
+/// Bytes surrounding the PCM data in the original WAV file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveMetadata {
+    pub head: Vec<u8>,
+    pub tail: Vec<u8>,
+}
+
+impl WaveMetadata {
+    pub const MAX_SIZE: usize = 1 << 20;
+
+    fn read(data: &[u8]) -> Result<Self> {
+        if data.len() < 6 {
+            return Err(InvalidData("short WAV metadata"));
+        }
+        let head = u32::from_le_bytes([data[0], data[1], data[2], 0]) as usize;
+        let tail = u32::from_le_bytes([data[3], data[4], data[5], 0]) as usize;
+        if head + tail != data.len() - 6 {
+            return Err(InvalidData("invalid WAV metadata sizes"));
+        }
+        Ok(Self {
+            head: data[6..6 + head].to_vec(),
+            tail: data[6 + head..].to_vec(),
+        })
+    }
+
+    pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<()> {
+        let len = self.head.len() + self.tail.len();
+        if len > Self::MAX_SIZE {
+            return Err(InvalidInput("WAV metadata exceeds 1 MiB"));
+        }
+        out.push(3);
+        out.extend_from_slice(&((len + 9) as u32).to_le_bytes()[..3]);
+        let start = out.len();
+        for n in [self.head.len(), self.tail.len()] {
+            out.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+        }
+        out.extend_from_slice(&self.head);
+        out.extend_from_slice(&self.tail);
+        out.extend(crc24(&out[start..]));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Metadata {
+    /// Original encoder version as major, minor, patch.
+    pub encoder_version: Option<[u8; 3]>,
+    /// Digest of interleaved little-endian PCM as stored in a WAV file.
+    pub md5: Option<[u8; 16]>,
+    pub wave: Option<WaveMetadata>,
+    pub(crate) last: Option<(u64, u32)>,
+}
+
+pub(crate) fn metadata(input: &mut BufReader<impl Read>) -> Result<(StreamInfo, Metadata)> {
+    let mut header = [0; 4];
+    input.read_exact(&mut header)?;
+    if &header != b"tBaK" {
+        return Err(InvalidData("missing TAK signature"));
+    }
+    let mut info = None;
+    let mut meta = Metadata::default();
+    loop {
+        input.read_exact(&mut header)?;
+        let size = u32::from_le_bytes(header) as usize >> 8;
+        let id = header[0] & 127;
+        match id {
+            0 if size == 0 => return Ok((info.ok_or(InvalidData("missing stream info"))?, meta)),
+            0 => return Err(InvalidData("invalid metadata terminator")),
+            1 => {
+                if info.is_some() {
+                    return Err(InvalidData("duplicate stream info"));
+                }
+                let mut r = Reader::new(input);
+                info = Some(StreamInfo::read(&mut r)?);
+                if r.finish()? != size as u64 {
+                    return Err(InvalidData("unexpected stream info length"));
+                }
+            }
+            2..=4 | 6 | 7 => {
+                if size < 3 {
+                    return Err(InvalidData("short metadata block"));
+                }
+                let mut block = vec![0; size];
+                input.read_exact(&mut block)?;
+                let (data, crc) = block.split_at(size - 3);
+                if crc24(data) != crc {
+                    return Err(CrcMismatch);
+                }
+                match (id, data) {
+                    (2, _) => {}
+                    (3, _) => meta.wave = Some(WaveMetadata::read(data)?),
+                    (4, &[patch, minor, major, ..]) => {
+                        meta.encoder_version = Some([major, minor, patch])
+                    }
+                    (6, _) => {
+                        meta.md5 = Some(
+                            data.try_into()
+                                .map_err(|_| InvalidData("invalid MD5 length"))?,
+                        )
+                    }
+                    (7, _) if data.len() == 8 => {
+                        let packed = u64::from_le_bytes(data.try_into().unwrap());
+                        meta.last = Some((packed & ((1 << 40) - 1), (packed >> 40) as u32));
+                    }
+                    _ => return Err(InvalidData("invalid metadata length")),
+                }
+            }
+            _ => {
+                if io::copy(&mut input.take(size as u64), &mut io::sink())? != size as u64 {
+                    return Err(InvalidData("truncated metadata"));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct FrameHeader {
+    pub index: u32,
+    pub last: bool,
+    pub len: usize,
+    pub bytes: u64,
+}
+
+impl FrameHeader {
+    pub fn read(input: &mut BufReader<impl Read>, info: StreamInfo) -> Result<Self> {
+        let mut h = Reader::new(input);
+        if h.get(16)? != 0xa0ff {
+            return Err(InvalidData("missing frame sync"));
+        }
+        let flags = h.get(3)?;
+        if flags & 4 != 0 {
+            return Err(Unsupported("unsupported frame metadata"));
+        }
+        let index = h.get(21)?;
+        let last = flags & 1 != 0;
+        let len = if last {
+            h.get(16)? as usize + 1
+        } else {
+            info.frame_samples()
+        };
+        if len > info.frame_samples() {
+            return Err(InvalidData("invalid final frame length"));
+        }
+        if flags & 2 != 0 {
+            let mut repeated = StreamInfo::read(&mut h)?;
+            // Streaming encoders can finalize the sample count in metadata only.
+            if repeated.total_samples.is_none() {
+                repeated.total_samples = info.total_samples;
+            }
+            if repeated != info {
+                return Err(InvalidData("inconsistent stream info"));
+            }
+            if h.get(6)? & 1 != 0 {
+                h.get(25)?;
+            }
+        }
+        Ok(Self {
+            index,
+            last,
+            len,
+            bytes: h.finish()?,
+        })
+    }
+}

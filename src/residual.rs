@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use crate::Error::InvalidData;
 use crate::{
     Result,
     bits::{Reader, Writer},
 };
+use std::io::Read;
 
 // Each codebook has a short prefix range, an extended range and
 // groups of equally sized tails identified by a unary quotient.
@@ -26,7 +28,7 @@ impl Book {
                 let (s, g) = if mode % 2 == 1 { (11, 4) } else { (6, 6) };
                 (4 + shift, s << shift, g << shift)
             }
-            _ => return Err("invalid residual mode"),
+            _ => return Err(InvalidData("invalid residual mode")),
         };
         Ok(Self {
             width,
@@ -69,7 +71,7 @@ impl Book {
         }
     }
 
-    fn decode(self, input: &mut Reader) -> Result<i32> {
+    fn decode(self, input: &mut Reader<impl Read>) -> Result<i32> {
         let mut x = input.get(self.width)?;
         if x >= self.short && input.get(1)? == 1 {
             let base = 1 << self.width;
@@ -84,19 +86,23 @@ impl Book {
                         w += input.get(5)?;
                     }
                     if w > 29 {
-                        return Err("invalid residual width");
+                        return Err(InvalidData("invalid residual width"));
                     }
                     if w != 0 {
                         q += 1 + input.get(w)?;
                     }
                 }
                 x = x
-                    .checked_add(self.group.checked_mul(q).ok_or("residual overflow")?)
-                    .ok_or("residual overflow")?;
+                    .checked_add(
+                        self.group
+                            .checked_mul(q)
+                            .ok_or(InvalidData("residual overflow"))?,
+                    )
+                    .ok_or(InvalidData("residual overflow"))?;
             }
             x = x
                 .checked_add(base - self.short)
-                .ok_or("residual overflow")?;
+                .ok_or(InvalidData("residual overflow"))?;
         }
         Ok((x >> 1) as i32 ^ -((x & 1) as i32))
     }
@@ -174,7 +180,7 @@ pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
     }
 }
 
-fn next_mode(input: &mut Reader, prev: u32) -> Result<u32> {
+fn next_mode(input: &mut Reader<impl Read>, prev: u32) -> Result<u32> {
     let mut n = 0;
     while n < 6 && input.get(1)? == 0 {
         n += 1;
@@ -193,17 +199,17 @@ fn next_mode(input: &mut Reader, prev: u32) -> Result<u32> {
         }
     };
     prev.checked_add_signed(delta)
-        .ok_or("invalid residual mode change")
+        .ok_or(InvalidData("invalid residual mode change"))
 }
 
-pub fn decode(input: &mut Reader, values: &mut [i32], rate: u32) -> Result<()> {
+pub fn decode(input: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Result<()> {
     let block = block_len(rate);
     let count = if input.get(1)? == 0 {
         1
     } else {
         let n = (values.len() + block / 2) / block;
         if !(2..=128).contains(&n) {
-            return Err("invalid residual partition count");
+            return Err(InvalidData("invalid residual partition count"));
         }
         n
     };

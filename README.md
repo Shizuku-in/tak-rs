@@ -1,20 +1,26 @@
 # tak-rs
 
-TAK lossless audio codec for 16-bit and 24-bit mono or stereo PCM. Encodes TAK 2.x and decodes TAK 1.x and 2.x.
+TAK lossless audio codec in safe Rust with no dependencies. Encodes TAK 2.x and decodes TAK 1.x and 2.x for 8, 16 and 24-bit mono or stereo PCM.
 
 ## Usage
 
 ```sh
 cargo build --release
 target/release/tak encode input.wav -o output.tak
+target/release/tak info output.tak
+target/release/tak verify output.tak
 target/release/tak decode output.tak -o restored.wav
 ```
 
-The CLI loads the entire file into memory and preserves only PCM samples. It discards tags and other metadata.
+The CLI streams audio and checks frame CRCs and any stored audio MD5. It preserves up to 1 MiB of WAV metadata from files. Use `--no-wave` to discard it.
+
+Use `-` for stdin or stdout. Encoding to stdout requires a known length and omits the MD5. Use `encode --ignore-size - -o output.tak` for piped WAV with a placeholder length.
+
+The library provides `Decoder` and `Encoder` for streaming and `decode` and `encode` for complete buffers.
 
 ## Tests
 
-Run `cargo test` for regression tests. To compare both codec directions with TAKC 2.3.3, set `TAKC` to the executable path and omit `TAKC_RUNNER` when running natively.
+Run `cargo test` for regression tests. To compare both directions with TAKC 2.3.3, omit `TAKC_RUNNER` when running natively.
 
 ```sh
 TAKC=/path/to/Takc.exe TAKC_RUNNER=wine cargo test --release --test interop -- --ignored

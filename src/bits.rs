@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::Result;
+use crate::{Error, Result};
+use std::io::{self, BufRead, BufReader, Read};
 
 const CRC24: [u32; 256] = {
     let mut table = [0; 256];
@@ -18,13 +19,18 @@ const CRC24: [u32; 256] = {
     table
 };
 
-fn crc24(data: &[u8]) -> [u8; 3] {
-    let mut crc = 0xb704ce_u32;
+fn update_crc(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         let index = (crc >> 16) as u8 ^ byte;
         crc = (crc << 8) ^ CRC24[index as usize];
     }
-    let [a, b, c, _] = crc.to_le_bytes();
+    crc
+}
+
+const INIT: u32 = 0xb704ce;
+
+pub fn crc24(data: &[u8]) -> [u8; 3] {
+    let [a, b, c, _] = update_crc(INIT, data).to_le_bytes();
     [a, b, c]
 }
 
@@ -60,31 +66,64 @@ impl Writer {
     }
 }
 
-#[derive(Clone, Copy)]
-pub struct Reader<'a> {
-    data: &'a [u8],
+// Bytes stay in the buffer until a refill or the end of a checksummed block.
+// The last word can include the CRC or even the next header.
+pub struct Reader<'a, R> {
+    src: &'a mut BufReader<R>,
     offset: usize,
+    read: u64,
+    crc: u32,
     cached: u64,
     left: u32,
 }
 
-impl<'a> Reader<'a> {
-    pub fn new(data: &'a [u8]) -> Self {
+impl<'a, R: Read> Reader<'a, R> {
+    pub fn new(src: &'a mut BufReader<R>) -> Self {
         Self {
-            data,
+            src,
             offset: 0,
+            read: 0,
+            crc: INIT,
             cached: 0,
             left: 0,
         }
     }
 
+    fn consume(&mut self) {
+        self.crc = update_crc(self.crc, &self.src.buffer()[..self.offset]);
+        self.src.consume(self.offset);
+        self.read += self.offset as u64;
+        self.offset = 0;
+    }
+
+    fn refill(&mut self) -> Result<()> {
+        self.consume();
+        loop {
+            match self.src.fill_buf() {
+                Ok([]) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    #[inline]
     pub fn get(&mut self, width: u32) -> Result<u32> {
         debug_assert!(width <= 32);
         while self.left < width {
-            let byte = *self.data.get(self.offset).ok_or("truncated bitstream")?;
-            self.cached |= u64::from(byte) << self.left;
-            self.offset += 1;
-            self.left += 8;
+            let bytes = &self.src.buffer()[self.offset..];
+            if let Some(word) = bytes.first_chunk::<4>() {
+                self.cached |= u64::from(u32::from_le_bytes(*word)) << self.left;
+                self.left += 32;
+                self.offset += 4;
+            } else if let Some(&byte) = bytes.first() {
+                self.cached |= u64::from(byte) << self.left;
+                self.left += 8;
+                self.offset += 1;
+            } else {
+                self.refill()?;
+            }
         }
         let value = self.cached & ((1 << width) - 1);
         self.cached >>= width;
@@ -97,12 +136,14 @@ impl<'a> Reader<'a> {
         Ok(((self.get(width)? << shift) as i32) >> shift)
     }
 
-    pub fn finish(self) -> Result<&'a [u8]> {
-        let (data, tail) = self.data.split_at(self.offset);
-        let (crc, rest) = tail.split_at_checked(3).ok_or("missing CRC")?;
-        if crc != crc24(data) {
-            return Err("CRC mismatch");
+    pub fn finish(mut self) -> Result<u64> {
+        self.offset -= (self.left / 8) as usize;
+        self.consume();
+        let mut crc = [0; 3];
+        self.src.read_exact(&mut crc)?;
+        if crc != self.crc.to_le_bytes()[..3] {
+            return Err(Error::CrcMismatch);
         }
-        Ok(rest)
+        Ok(self.read + 3)
     }
 }

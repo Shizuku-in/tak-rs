@@ -1,25 +1,177 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #![forbid(unsafe_code)]
-use std::{env, fs, io::Write, process::ExitCode};
-mod wave;
-use wave::{read_wave, write_wave};
 
-fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let usage = "usage: tak encode input.wav -o output.tak | tak decode input.tak -o output.wav";
-    let [cmd, input, flag, output] = args.as_slice() else {
-        return Err(usage.into());
-    };
-    if flag != "-o" {
-        return Err(usage.into());
+mod wave;
+
+use std::{
+    env,
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, BufWriter, Read, Seek, Write},
+    process::ExitCode,
+};
+use tak::{Decoder, Encoder, EncoderConfig, Error::InvalidInput, Result};
+
+const USAGE: &str = "Usage: tak encode [--no-wave] [--ignore-size] INPUT.wav -o OUTPUT.tak
+       tak decode [--no-wave] INPUT.tak -o OUTPUT.wav
+       tak info INPUT.tak
+       tak verify INPUT.tak
+
+Use - for stdin or stdout. --no-wave discards the original WAV metadata.
+--ignore-size reads PCM until EOF and requires a seekable output file.";
+
+fn open_input(path: &OsStr) -> Result<Box<dyn Read>> {
+    Ok(if path == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(File::open(path)?)
+    })
+}
+
+fn create_output(path: &OsStr, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let mut file = File::create_new(path)?;
+    let result = write(&mut file);
+    if result.is_err() {
+        drop(file);
+        fs::remove_file(path)?;
     }
-    let bytes = match cmd.to_str() {
-        Some("encode") => tak::encode(&read_wave(&fs::read(input)?)?)?,
-        Some("decode") => write_wave(tak::decode(&fs::read(input)?)?)?,
-        _ => return Err(usage.into()),
+    result
+}
+
+fn encode(input: &OsStr, output: &OsStr, preserve: bool, ignore_size: bool) -> Result<()> {
+    let (header, wave, mut source): (_, _, Box<dyn Read>) = if input == "-" {
+        let mut stdin = io::stdin().lock();
+        (
+            wave::Header::read(&mut stdin, ignore_size)?,
+            None,
+            Box::new(stdin),
+        )
+    } else {
+        let mut file = File::open(input)?;
+        let header = wave::Header::read(&mut file, ignore_size)?;
+        let wave = if preserve && !ignore_size {
+            header.metadata(&mut file)?
+        } else {
+            None
+        };
+        (header, wave, Box::new(file))
     };
-    fs::File::create_new(output)?.write_all(&bytes)?;
+    let config = EncoderConfig {
+        format: header.format,
+        wave,
+    };
+    if output == "-" {
+        let len = header.samples.ok_or(InvalidInput(
+            "encoding to stdout requires a known WAV data size",
+        ))?;
+        let encoder = Encoder::streaming(BufWriter::new(io::stdout().lock()), config, len)?;
+        header.encode(&mut source, encoder)
+    } else {
+        create_output(output, |file| {
+            let encoder = Encoder::new(BufWriter::new(file), config)?;
+            header.encode(&mut source, encoder)
+        })
+    }
+}
+
+fn decode(input: &OsStr, output: &OsStr, restore: bool) -> Result<()> {
+    let decoder = Decoder::new(open_input(input)?)?;
+    if output == "-" {
+        wave::decode(
+            decoder,
+            &mut BufWriter::new(io::stdout().lock()),
+            restore,
+            false,
+        )?;
+        Ok(())
+    } else {
+        create_output(output, |file| {
+            let patch = wave::decode(decoder, &mut BufWriter::new(&mut *file), restore, true)?;
+            if let Some(header) = patch {
+                file.rewind()?;
+                file.write_all(&header)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn info(input: &OsStr) -> Result<()> {
+    let decoder = Decoder::new(open_input(input)?)?;
+    let info = decoder.info();
+    let format = info.format;
+    let meta = decoder.metadata();
+    let mut out = io::stdout().lock();
+    writeln!(out, "Codec: {}", info.codec)?;
+    writeln!(out, "Sample rate: {} Hz", format.rate)?;
+    writeln!(out, "Channels: {}", format.channels)?;
+    writeln!(out, "Bits per sample: {}", format.bits)?;
+    writeln!(out, "Frame samples: {}", info.frame_samples())?;
+    if let Some(n) = info.total_samples {
+        writeln!(out, "Samples per channel: {n}")?;
+        writeln!(out, "Duration: {:.3} s", n as f64 / f64::from(format.rate))?;
+    }
+    if let Some([a, b, c]) = meta.encoder_version {
+        writeln!(out, "Encoder: TAK {a}.{b}.{c}")?;
+    }
+    if let Some(wave) = &meta.wave {
+        writeln!(out, "WAV header: {} bytes", wave.head.len())?;
+        writeln!(out, "WAV trailer: {} bytes", wave.tail.len())?;
+    }
+    if let Some(md5) = meta.md5 {
+        write!(out, "MD5: ")?;
+        for byte in md5 {
+            write!(out, "{byte:02x}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn verify(input: &OsStr) -> Result<()> {
+    let mut decoder = Decoder::new(open_input(input)?)?;
+    while decoder.next_frame()?.is_some() {}
+    let checks = if decoder.metadata().md5.is_some() {
+        "CRC and MD5"
+    } else {
+        "CRC"
+    };
+    writeln!(
+        io::stdout().lock(),
+        "OK ({} samples per channel, {checks})",
+        decoder.position()
+    )?;
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "--help" || cmd == "-h" => writeln!(io::stdout().lock(), "{USAGE}")?,
+        [cmd] if cmd == "--version" => {
+            writeln!(io::stdout().lock(), "tak {}", env!("CARGO_PKG_VERSION"))?
+        }
+        [cmd, input] if cmd == "info" => info(input)?,
+        [cmd, input] if cmd == "verify" => verify(input)?,
+        [cmd, options @ .., input, flag, output] if flag == "-o" => {
+            let mut preserve = true;
+            let mut ignore_size = false;
+            for opt in options {
+                match opt.to_str() {
+                    Some("--no-wave") => preserve = false,
+                    Some("--ignore-size") if cmd == "encode" => ignore_size = true,
+                    _ => return Err(InvalidInput(USAGE)),
+                }
+            }
+            match cmd.to_str() {
+                Some("encode") => encode(input, output, preserve, ignore_size)?,
+                Some("decode") => decode(input, output, preserve)?,
+                _ => return Err(InvalidInput(USAGE)),
+            }
+        }
+        _ => return Err(InvalidInput(USAGE)),
+    }
     Ok(())
 }
 

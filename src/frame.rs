@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use crate::Error::InvalidData;
 use crate::{
-    Info, Result,
+    Result, StreamInfo,
     bits::{Reader, Writer},
     predict,
 };
+use std::io::Read;
 
 fn magnitude(x: i32) -> u32 {
     32 - x.unsigned_abs().leading_zeros()
@@ -37,16 +39,20 @@ fn decorrelate([left, right]: &mut [Vec<i32>; 2]) -> u32 {
     mode as u32
 }
 
-pub fn encode(info: Info, chunk: &[i32]) -> Writer {
+pub fn encode(info: StreamInfo, chunk: &[i32]) -> Writer {
     let mut out = Writer::default();
-    let len = chunk.len() / info.channels;
+    let len = chunk.len() / info.format.channels;
     let mut planes = [Vec::new(), Vec::new()];
     let mut params = [(0, 0); 2];
-    for c in 0..info.channels {
-        let mut values: Vec<_> = chunk[c..].iter().step_by(info.channels).copied().collect();
+    for c in 0..info.format.channels {
+        let mut values: Vec<_> = chunk[c..]
+            .iter()
+            .step_by(info.format.channels)
+            .copied()
+            .collect();
         if len < 16 {
             for v in values {
-                out.put(v as u32, info.bits);
+                out.put(v as u32, info.format.bits);
             }
             continue;
         }
@@ -78,22 +84,22 @@ pub fn encode(info: Info, chunk: &[i32]) -> Writer {
     if len < 16 {
         return out;
     }
-    let stereo = if info.channels == 2 {
+    let stereo = if info.format.channels == 2 {
         decorrelate(&mut planes)
     } else {
         0
     };
-    for (values, (shift, order)) in planes[..info.channels].iter().zip(params) {
+    for (values, (shift, order)) in planes[..info.format.channels].iter().zip(params) {
         out.put(u32::from(shift != 0), 1);
         if shift != 0 {
             out.put(shift - 1, 4);
         }
-        out.put(values[0] as u32, info.bits - shift);
+        out.put(values[0] as u32, info.format.bits - shift);
         out.put(order as u32, 2);
         out.put(0, 3);
-        predict::encode(&mut out, &values[1..], info.rate);
+        predict::encode(&mut out, &values[1..], info.format.rate);
     }
-    if info.channels == 2 {
+    if info.format.channels == 2 {
         out.put(stereo << 1, 4);
     }
     out
@@ -107,30 +113,35 @@ pub fn integrate(values: &mut [i32], order: usize) {
     }
 }
 
-pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) -> Result<()> {
+pub fn decode(
+    info: StreamInfo,
+    len: usize,
+    r: &mut Reader<impl Read>,
+    samples: &mut Vec<i32>,
+) -> Result<()> {
     if info.codec == 0 && len >= 16 {
         return crate::legacy::decode(info, len, r, samples);
     }
     let mut planes = [Vec::new(), Vec::new()];
     let mut params = [(0, 0); 2];
-    for (c, values) in planes[..info.channels].iter_mut().enumerate() {
+    for (c, values) in planes[..info.format.channels].iter_mut().enumerate() {
         values.resize(len, 0);
         if len < 16 {
             for v in values {
-                *v = r.signed(info.bits)?;
+                *v = r.signed(info.format.bits)?;
             }
             continue;
         }
         let shift = if r.get(1)? == 0 { 0 } else { r.get(4)? + 1 };
-        if shift >= info.bits {
-            return Err("invalid sample shift");
+        if shift >= info.format.bits {
+            return Err(InvalidData("invalid sample shift"));
         }
-        values[0] = r.signed(info.bits - shift)?;
+        values[0] = r.signed(info.format.bits - shift)?;
         params[c] = (shift, r.get(2)? as usize);
-        predict::subframes(r, &mut values[1..], info.rate)?;
+        predict::subframes(r, &mut values[1..], info.format.rate)?;
     }
-    if info.channels == 2 && len >= 16 {
-        predict::stereo(r, &mut planes, info.rate)?;
+    if info.format.channels == 2 && len >= 16 {
+        predict::stereo(r, &mut planes, info.format.rate)?;
     }
     for (values, (shift, order)) in planes.iter_mut().zip(params) {
         integrate(values, order);
@@ -139,7 +150,7 @@ pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) ->
         }
     }
     for i in 0..len {
-        for plane in &planes[..info.channels] {
+        for plane in &planes[..info.format.channels] {
             samples.push(plane[i]);
         }
     }

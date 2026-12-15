@@ -3,8 +3,32 @@
 use std::{env, fs, path::Path, process::Command};
 use tak::Audio;
 
-#[path = "../src/wave.rs"]
-mod wave;
+fn wave(audio: &Audio) -> Vec<u8> {
+    let width = audio.bits as usize / 8;
+    let align = (width * audio.channels) as u16;
+    let len = (audio.samples.len() * width) as u32;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + len + (len & 1)).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+    out.extend((audio.channels as u16).to_le_bytes());
+    out.extend(audio.rate.to_le_bytes());
+    out.extend((audio.rate * u32::from(align)).to_le_bytes());
+    out.extend(align.to_le_bytes());
+    out.extend((audio.bits as u16).to_le_bytes());
+    out.extend(b"data");
+    out.extend(len.to_le_bytes());
+    for &sample in &audio.samples {
+        if width == 1 {
+            out.push((sample + 128) as u8);
+        } else {
+            out.extend(&sample.to_le_bytes()[..width]);
+        }
+    }
+    if len & 1 != 0 {
+        out.push(0);
+    }
+    out
+}
 
 fn signal(rate: u32, channels: usize, bits: u32) -> Audio {
     let peak = 1i32 << (bits - 1);
@@ -55,20 +79,17 @@ fn interop() {
         assert!(output.status.success(), "{args:?}: {output:?}");
     };
     for (rate, channels, bits) in [
+        (11025, 1, 8),
         (8000, 1, 16),
         (44100, 2, 16),
         (48000, 2, 24),
         (96000, 1, 24),
     ] {
-        let input = signal(rate, channels, bits);
-        fs::write(
-            dir.join("input.wav"),
-            wave::write_wave(input.clone()).unwrap(),
-        )
-        .unwrap();
+        let input = wave(&signal(rate, channels, bits));
+        fs::write(dir.join("input.wav"), &input).unwrap();
         let check = |file: &str| {
             let path = dir.join(file);
-            let decoded = wave::read_wave(&fs::read(&path).unwrap()).unwrap();
+            let decoded = fs::read(&path).unwrap();
             assert!(
                 decoded == input,
                 "{file} mismatch at {rate} Hz, {channels} channels, {bits} bits"
@@ -76,7 +97,10 @@ fn interop() {
             fs::remove_file(path).unwrap();
         };
         for preset in ["-p0", "-p1", "-p2", "-p3", "-p4m"] {
-            run(reference(), &["-e", "-v", preset, "input.wav", "ref.tak"]);
+            run(
+                reference(),
+                &["-e", "-v", "-md5", preset, "input.wav", "ref.tak"],
+            );
             run(rust(), &["decode", "ref.tak", "-o", "rust.wav"]);
             check("rust.wav");
             fs::remove_file(dir.join("ref.tak")).unwrap();

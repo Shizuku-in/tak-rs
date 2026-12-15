@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! TAK 1.x (codec 0) uses different residual codes, filters and stereo modes.
-use crate::{Info, Result, bits::Reader, frame::integrate};
+use crate::Error::InvalidData;
+use crate::{Result, StreamInfo, bits::Reader, frame::integrate};
+use std::io::Read;
 
-fn unary(r: &mut Reader, limit: u32) -> Result<u32> {
+fn unary(r: &mut Reader<impl Read>, limit: u32) -> Result<u32> {
     let mut n = 0;
     while n < limit && r.get(1)? == 0 {
         n += 1;
@@ -11,11 +13,11 @@ fn unary(r: &mut Reader, limit: u32) -> Result<u32> {
     Ok(n)
 }
 
-fn signed(r: &mut Reader, x: i32) -> Result<i32> {
+fn signed(r: &mut Reader<impl Read>, x: i32) -> Result<i32> {
     Ok(if r.get(1)? == 1 { -x } else { x })
 }
 
-fn modes(r: &mut Reader, modes: &mut [u32]) -> Result<()> {
+fn modes(r: &mut Reader<impl Read>, modes: &mut [u32]) -> Result<()> {
     let kind = r.get(2)?;
     let mut m = r.get(6)? as i32;
     if kind == 0 {
@@ -26,7 +28,7 @@ fn modes(r: &mut Reader, modes: &mut [u32]) -> Result<()> {
         return Ok(());
     }
     if kind == 3 {
-        return Err("invalid legacy mode coding");
+        return Err(InvalidData("invalid legacy mode coding"));
     }
     modes[0] = m as u32;
     for v in &mut modes[1..] {
@@ -55,13 +57,19 @@ fn ceil_log(x: u32) -> u32 {
     (32 - x.saturating_sub(1).leading_zeros()).max(1)
 }
 
-fn segment(r: &mut Reader, values: &mut [i32], mode: u32, bits: u32, split: bool) -> Result<()> {
+fn segment(
+    r: &mut Reader<impl Read>,
+    values: &mut [i32],
+    mode: u32,
+    bits: u32,
+    split: bool,
+) -> Result<()> {
     if mode == 0 {
         values.fill(0);
         return Ok(());
     }
     if mode > 50 || bits > 28 {
-        return Err("invalid legacy residual mode");
+        return Err(InvalidData("invalid legacy residual mode"));
     }
     let limit: u32 = if bits == 0 { 0 } else { 1 << bits };
     if mode <= 3 {
@@ -75,7 +83,7 @@ fn segment(r: &mut Reader, values: &mut [i32], mode: u32, bits: u32, split: bool
             1 + ceil_log(max)
         };
         if width == 0 {
-            return Err("invalid legacy residual width");
+            return Err(InvalidData("invalid legacy residual width"));
         }
         for v in values {
             let x = r.get(mode)? as i32;
@@ -109,7 +117,8 @@ fn segment(r: &mut Reader, values: &mut [i32], mode: u32, bits: u32, split: bool
     };
     let escape = base + 9 * stride;
     let extra = if !split {
-        bits.checked_sub(10).ok_or("invalid legacy escape width")?
+        bits.checked_sub(10)
+            .ok_or(InvalidData("invalid legacy escape width"))?
     } else if limit < escape + stride {
         0
     } else {
@@ -139,7 +148,7 @@ fn boundary(i: usize, rate: usize, div: usize, align: usize) -> usize {
     (i * rate / div + align / 2) & !(align - 1)
 }
 
-fn residual(r: &mut Reader, values: &mut [i32], rate: usize) -> Result<()> {
+fn residual(r: &mut Reader<impl Read>, values: &mut [i32], rate: usize) -> Result<()> {
     if r.get(1)? == 0 {
         let mode = r.get(6)?;
         let bits = if mode == 0 { 0 } else { r.get(5)? };
@@ -156,7 +165,7 @@ fn residual(r: &mut Reader, values: &mut [i32], rate: usize) -> Result<()> {
         count += 1;
     }
     if count < 2 {
-        return Err("invalid legacy partition count");
+        return Err(InvalidData("invalid legacy partition count"));
     }
     let mut codes = [0; 128];
     modes(r, &mut codes[..count])?;
@@ -181,7 +190,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn read(r: &mut Reader, order: usize, shift: u32) -> Result<Self> {
+    fn read(r: &mut Reader<impl Read>, order: usize, shift: u32) -> Result<Self> {
         let frac = 10 - r.get(3)?;
         let differential = order >= 12 && r.get(1)? != 0;
         let mut taps = vec![0; order];
@@ -197,7 +206,7 @@ impl Filter {
                 r.get(4)?
             };
             if width == 0 {
-                return Err("invalid legacy coefficient width");
+                return Err(InvalidData("invalid legacy coefficient width"));
             }
             for t in group {
                 *t = r.signed(width)?;
@@ -237,26 +246,30 @@ impl Filter {
     }
 }
 
-fn warmup(r: &mut Reader, v: &mut [i32], rate: usize) -> Result<()> {
+fn warmup(r: &mut Reader<impl Read>, v: &mut [i32], rate: usize) -> Result<()> {
     let order = r.get(2)? as usize;
     if order > 2 {
-        return Err("invalid legacy warmup");
+        return Err(InvalidData("invalid legacy warmup"));
     }
     residual(r, v, rate)?;
     integrate(v, order);
     Ok(())
 }
 
-fn channel(r: &mut Reader, v: &mut [i32], info: Info) -> Result<(u32, Option<Filter>)> {
+fn channel(
+    r: &mut Reader<impl Read>,
+    v: &mut [i32],
+    info: StreamInfo,
+) -> Result<(u32, Option<Filter>)> {
     let shift = if r.get(1)? == 0 { 0 } else { r.get(4)? + 1 };
-    if shift >= info.bits {
-        return Err("invalid legacy shift");
+    if shift >= info.format.bits {
+        return Err(InvalidData("invalid legacy shift"));
     }
-    v[0] = r.signed(info.bits - shift)?;
+    v[0] = r.signed(info.format.bits - shift)?;
     let filter = if r.get(1)? != 0 {
         let s = r.get(4)?;
         if r.get(2)? != 0 {
-            return Err("invalid legacy channel filter");
+            return Err(InvalidData("invalid legacy channel filter"));
         }
         Some(Filter::read(r, 4, s)?)
     } else {
@@ -264,9 +277,9 @@ fn channel(r: &mut Reader, v: &mut [i32], info: Info) -> Result<(u32, Option<Fil
     };
     let count = 1 + r.get(3)? as usize;
     if count > 5 {
-        return Err("invalid legacy subframe count");
+        return Err(InvalidData("invalid legacy subframe count"));
     }
-    let rate = info.rate as usize;
+    let rate = info.format.rate as usize;
     let mut ends = [v.len() - 1; 5];
     for end in &mut ends[..count - 1] {
         *end = boundary(r.get(6)? as usize, rate, 256, 8);
@@ -274,7 +287,7 @@ fn channel(r: &mut Reader, v: &mut [i32], info: Info) -> Result<(u32, Option<Fil
     let mut start = 0;
     for &end in &ends[..count] {
         if end <= start || end >= v.len() {
-            return Err("invalid legacy subframe length");
+            return Err(InvalidData("invalid legacy subframe length"));
         }
         let part = &mut v[1 + start..=end];
         if r.get(1)? == 0 {
@@ -285,7 +298,7 @@ fn channel(r: &mut Reader, v: &mut [i32], info: Info) -> Result<(u32, Option<Fil
                 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256,
             ][r.get(4)? as usize];
             if order >= part.len() {
-                return Err("short legacy predictor");
+                return Err(InvalidData("short legacy predictor"));
             }
             warmup(r, &mut part[..order], rate)?;
             let filter = Filter::read(r, order, s)?;
@@ -297,21 +310,30 @@ fn channel(r: &mut Reader, v: &mut [i32], info: Info) -> Result<(u32, Option<Fil
     Ok((shift, filter))
 }
 
-pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) -> Result<()> {
-    let mode = if info.channels == 2 { r.get(3)? } else { 0 };
+pub fn decode(
+    info: StreamInfo,
+    len: usize,
+    r: &mut Reader<impl Read>,
+    samples: &mut Vec<i32>,
+) -> Result<()> {
+    let mode = if info.format.channels == 2 {
+        r.get(3)?
+    } else {
+        0
+    };
     if mode > 5 {
-        return Err("invalid legacy stereo mode");
+        return Err(InvalidData("invalid legacy stereo mode"));
     }
     let mut planes = [vec![0; len], vec![0; len]];
     let first = usize::from(matches!(mode, 2 | 4));
     let mut params = [(0, None), (0, None)];
     params[first] = channel(r, &mut planes[first], info)?;
-    if info.channels == 2 {
+    if info.format.channels == 2 {
         let cross = if matches!(mode, 1 | 2) {
             let flags = r.get(2)?;
             let shift = r.get(4)?;
             if r.get(2)? != 1 || len < 257 {
-                return Err("invalid legacy stereo filter");
+                return Err(InvalidData("invalid legacy stereo filter"));
             }
             Some((flags, Filter::read(r, 8, shift)?))
         } else {
@@ -344,7 +366,7 @@ pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) ->
             }
         }
     }
-    for (v, (shift, filter)) in planes.iter_mut().zip(params).take(info.channels) {
+    for (v, (shift, filter)) in planes.iter_mut().zip(params).take(info.format.channels) {
         if let Some(f) = filter {
             f.restore(&mut v[1..]);
         }
@@ -354,7 +376,7 @@ pub fn decode(info: Info, len: usize, r: &mut Reader, samples: &mut Vec<i32>) ->
         }
     }
     for i in 0..len {
-        for v in &planes[..info.channels] {
+        for v in &planes[..info.format.channels] {
             samples.push(v[i]);
         }
     }

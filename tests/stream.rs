@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::io::{self, Cursor, Read, Write};
+use tak::{Decoder, Encoder, Error, Format};
+
+const PCM: Format = Format {
+    rate: 44100,
+    channels: 2,
+    bits: 16,
+};
+
+struct ShortReads<R>(R, bool);
+
+impl<R: Read> Read for ShortReads<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.1 = !self.1;
+        if self.1 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let n = buf.len().min(3);
+        self.0.read(&mut buf[..n])
+    }
+}
+
+#[test]
+fn fragmented_stream_preserves_frame_boundaries_and_trailing_data() {
+    let samples: Vec<_> = (0..8192).flat_map(|i| [i, -i]).collect();
+    let mut file = Cursor::new(Vec::new());
+    file.write_all(b"prefix").unwrap();
+    let mut encoder = Encoder::new(file, PCM).unwrap();
+    for chunk in samples.chunks(53) {
+        encoder.write_samples(chunk).unwrap();
+    }
+    let mut file = encoder.finish().unwrap();
+    file.write_all(b"trailer").unwrap();
+
+    let mut decoder = Decoder::new(ShortReads(&file.get_ref()[6..], false)).unwrap();
+    assert_eq!(decoder.info().total_samples, Some(8192));
+    for frame in samples.chunks(8192) {
+        assert_eq!(decoder.next_frame().unwrap(), Some(frame));
+    }
+    assert_eq!(decoder.position(), 8192);
+    assert!(decoder.next_frame().unwrap().is_none());
+    let mut tail = Vec::new();
+    decoder.into_inner().read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, b"trailer");
+}
+
+#[test]
+fn nonseekable_stream_requires_exact_sample_count() {
+    let mut encoder = Encoder::streaming(Vec::new(), PCM, 1).unwrap();
+    encoder.write_samples(&[1]).unwrap();
+    assert!(encoder.write_samples(&[2, 3]).is_err());
+    assert!(encoder.write_samples(&[32768]).is_err());
+    encoder.write_samples(&[-2]).unwrap();
+    assert_eq!(
+        tak::decode(&encoder.finish().unwrap()).unwrap().samples,
+        [1, -2]
+    );
+
+    let mut encoder = Encoder::streaming(io::sink(), PCM, 2).unwrap();
+    encoder.write_samples(&[1, 2]).unwrap();
+    assert!(encoder.finish().is_err());
+}
+
+#[test]
+fn checks_audio_digest_even_when_all_block_crcs_are_valid() {
+    let format = Format {
+        channels: 1,
+        bits: 8,
+        ..PCM
+    };
+    let encode = |samples: &[i32]| {
+        let mut encoder = Encoder::new(Cursor::new(Vec::new()), format).unwrap();
+        encoder.write_samples(samples).unwrap();
+        encoder.finish().unwrap().into_inner()
+    };
+    // Signed 8-bit samples map to the RFC 1321 "abc" test vector in WAV.
+    let mut bytes = encode(&[-31, -30, -29]);
+    let md5 = [
+        0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f,
+        0x72,
+    ];
+    let decoder = Decoder::new(bytes.as_slice()).unwrap();
+    assert_eq!(decoder.metadata().md5, Some(md5));
+    let other = encode(&[0, 1, 2]);
+    let offset = bytes.windows(16).position(|w| w == md5).unwrap();
+    bytes[offset..offset + 19].copy_from_slice(&other[offset..offset + 19]);
+    assert!(matches!(tak::decode(&bytes), Err(Error::Md5Mismatch)));
+}

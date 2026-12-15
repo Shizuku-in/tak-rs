@@ -82,7 +82,7 @@ fn reject_corruption_and_truncation() {
     // A payload CRC error must fail even when the samples are readable.
     let mut damaged = STEREO.to_vec();
     *damaged.last_mut().unwrap() ^= 1;
-    assert_eq!(decode(&damaged), Err("CRC mismatch"));
+    assert!(matches!(decode(&damaged), Err(tak::Error::CrcMismatch)));
 }
 
 #[test]

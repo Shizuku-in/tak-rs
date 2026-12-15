@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use crate::{
+    Error::InvalidInput,
+    Format, Result, StreamInfo, WaveMetadata,
+    bits::{Writer, crc24},
+    container::MAX_SAMPLES,
+    frame,
+    md5::Md5,
+};
+use std::io::{self, Seek, SeekFrom, Write};
+
+/// Optional settings for [Encoder]. A [Format] alone selects the defaults.
+#[derive(Debug, Clone)]
+pub struct EncoderConfig {
+    pub format: Format,
+    pub wave: Option<WaveMetadata>,
+}
+
+impl From<Format> for EncoderConfig {
+    fn from(format: Format) -> Self {
+        Self { format, wave: None }
+    }
+}
+
+struct FileHeader<W> {
+    start: u64,
+    seek: fn(&mut W, SeekFrom) -> io::Result<u64>,
+    md5: Md5,
+}
+
+/// Incremental TAK encoder. Call [finish](Self::finish) to write the last frame.
+#[must_use = "call finish to complete the stream"]
+pub struct Encoder<W> {
+    output: W,
+    info: StreamInfo,
+    samples: Vec<i32>,
+    values: u64,
+    bytes: u64,
+    failed: bool,
+    file: Option<FileHeader<W>>,
+}
+
+impl<W: Write + Seek> Encoder<W> {
+    /// Start a file at the current position. Finishing fills in the sample
+    /// count, last-frame locator and audio MD5.
+    pub fn new(mut output: W, config: impl Into<EncoderConfig>) -> Result<Self> {
+        let file = FileHeader {
+            start: output.stream_position()?,
+            seek: W::seek,
+            md5: Md5::new(),
+        };
+        Self::start(output, config.into(), None, Some(file))
+    }
+}
+
+impl<W: Write> Encoder<W> {
+    /// Start a non-seekable stream with an exact sample count per channel.
+    pub fn streaming(
+        output: W,
+        config: impl Into<EncoderConfig>,
+        total_samples: u64,
+    ) -> Result<Self> {
+        Self::start(output, config.into(), Some(total_samples), None)
+    }
+
+    fn start(
+        output: W,
+        config: EncoderConfig,
+        total_samples: Option<u64>,
+        file: Option<FileHeader<W>>,
+    ) -> Result<Self> {
+        let info = StreamInfo::new(config.format, total_samples)?;
+        let mut encoder = Self {
+            output,
+            info,
+            samples: Vec::with_capacity(info.frame_samples() * info.format.channels),
+            values: 0,
+            bytes: 0,
+            failed: false,
+            file,
+        };
+        let mut header = encoder.header(encoder.file.as_ref().map(|_| (0, [0; 16])));
+        if let Some(wave) = config.wave {
+            wave.write(&mut header)?;
+        }
+        header.extend([0; 4]);
+        encoder.output.write_all(&header)?;
+        Ok(encoder)
+    }
+
+    fn header(&self, file: Option<(usize, [u8; 16])>) -> Vec<u8> {
+        let mut out = b"tBaK\x01\x0d\0\0".to_vec();
+        let mut stream = Writer::default();
+        self.info.write(&mut stream);
+        stream.finish(&mut out);
+        if let Some((last_len, md5)) = file {
+            out.extend([7, 11, 0, 0]);
+            let offset = self.bytes - last_len as u64;
+            let mut w = Writer::default();
+            w.put(offset as u32, 32);
+            w.put((offset >> 32) as u32, 8);
+            w.put(last_len as u32, 24);
+            w.finish(&mut out);
+            out.extend([6, 19, 0, 0]);
+            out.extend(md5);
+            out.extend(crc24(&md5));
+        }
+        out
+    }
+
+    /// Append interleaved signed PCM. Calls can split frames or channel groups.
+    pub fn write_samples(&mut self, mut samples: &[i32]) -> Result<()> {
+        if self.failed {
+            return Err(InvalidInput("encoder has failed"));
+        }
+        let format = self.info.format;
+        let count = self.values + samples.len() as u64;
+        if count > self.info.total_samples.unwrap_or(MAX_SAMPLES) * format.channels as u64 {
+            return Err(InvalidInput("too many samples"));
+        }
+        if !format.in_range(samples) {
+            return Err(InvalidInput("sample out of range"));
+        }
+
+        // Keep one full frame pending until another sample proves it isn't last.
+        let size = self.info.frame_samples() * format.channels;
+        while !samples.is_empty() {
+            if self.samples.len() == size {
+                self.write_frame(false)?;
+            }
+            let n = samples.len().min(size - self.samples.len());
+            self.samples.extend_from_slice(&samples[..n]);
+            self.values += n as u64;
+            samples = &samples[n..];
+        }
+        Ok(())
+    }
+
+    fn write_frame(&mut self, last: bool) -> Result<usize> {
+        let channels = self.info.format.channels;
+        let first = (self.values - self.samples.len() as u64) / channels as u64;
+        let index = first / self.info.frame_samples() as u64;
+        let mut out = Vec::new();
+        let mut h = Writer::default();
+        h.put(0xa0ff, 16);
+        h.put(2 + u32::from(last), 3);
+        h.put(index as u32, 21);
+        if last {
+            h.put((self.samples.len() / channels - 1) as u32, 16);
+        }
+        self.info.write(&mut h);
+        h.put(0, 6);
+        h.finish(&mut out);
+        frame::encode(self.info, &self.samples).finish(&mut out);
+        if let Some(file) = &mut self.file {
+            file.md5.update_pcm(&self.samples, self.info.format.bits);
+        }
+        self.failed = true;
+        self.output.write_all(&out)?;
+        self.failed = false;
+        self.bytes += out.len() as u64;
+        self.samples.clear();
+        Ok(out.len())
+    }
+
+    /// Finalize a nonempty stream, flush it and return the underlying writer.
+    pub fn finish(mut self) -> Result<W> {
+        let channels = self.info.format.channels as u64;
+        if self.failed {
+            return Err(InvalidInput("encoder has failed"));
+        }
+        if self.values == 0 || !self.values.is_multiple_of(channels) {
+            return Err(InvalidInput("empty or incomplete PCM"));
+        }
+        if self
+            .info
+            .total_samples
+            .is_some_and(|n| self.values != n * channels)
+        {
+            return Err(InvalidInput("sample count mismatch"));
+        }
+        let len = self.write_frame(true)?;
+        if let Some(file) = self.file.take() {
+            self.info.total_samples = Some(self.values / channels);
+            let header = self.header(Some((len, file.md5.finish())));
+            let end = (file.seek)(&mut self.output, SeekFrom::Current(0))?;
+            (file.seek)(&mut self.output, SeekFrom::Start(file.start))?;
+            self.output.write_all(&header)?;
+            (file.seek)(&mut self.output, SeekFrom::Start(end))?;
+        }
+        self.output.flush()?;
+        Ok(self.output)
+    }
+}
