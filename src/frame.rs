@@ -16,7 +16,7 @@ fn magnitude(x: i32) -> u32 {
 
 // A first sample is stored separately for each channel. Stereo transforms
 // operate on differences only, before those samples are integrated back.
-fn decorrelate(left: &mut [i32], right: &mut [i32]) -> u32 {
+pub fn decorrelate(left: &mut [i32], right: &mut [i32]) -> u32 {
     let mut costs = [0; 4];
     for (&l, &r) in left[1..].iter().zip(&right[1..]) {
         let side = r - l;
@@ -45,7 +45,7 @@ fn transform(left: &mut [i32], right: &mut [i32], mode: usize) {
     }
 }
 
-fn difference(values: &mut [i32], order: usize) {
+pub fn difference(values: &mut [i32], order: usize) {
     if order != 0 {
         // Preserve the starting value of each lower-order difference.
         for i in (order..values.len()).rev() {
@@ -199,6 +199,9 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
     }
     if len < 16 {
         return out;
+    }
+    if info.codec == 0 {
+        return crate::legacy::encode(info, &mut planes[..channels], &shifts, level);
     }
     let mut sequence = std::array::from_fn::<_, MAX_CHANNELS, _>(|i| (i, Writer::default()));
     let mode = if channels <= 2 && level == Compression::High {

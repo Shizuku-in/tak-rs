@@ -80,12 +80,21 @@ impl StreamInfo {
         layout: Option<PcmLayout>,
         total_samples: Option<u64>,
         level: Compression,
+        legacy: bool,
     ) -> Result<Self> {
         // Older files may use a wider range, including their embedded WAV.
         if !(8000..=192000).contains(&format.rate) {
             return Err(Unsupported("expected a sample rate of 8000..192000 Hz"));
         }
         format.validate()?;
+        if legacy && (format.rate > 96000 || format.channels > 2) {
+            return Err(Unsupported(
+                "TAK 1.x requires mono or stereo at 8000..96000 Hz",
+            ));
+        }
+        if legacy && layout.is_some() {
+            return Err(Unsupported("extended PCM layouts require TAK 2.x"));
+        }
         if let Some(layout) = layout
             && (!(1..=format.bits).contains(&layout.valid_bits)
                 || layout.speakers.iter().any(|&id| id > 63)
@@ -97,7 +106,13 @@ impl StreamInfo {
             return Err(InvalidInput("invalid sample count"));
         }
         Ok(Self {
-            codec: if format.channels > 2 { 4 } else { 2 },
+            codec: if legacy {
+                0
+            } else if format.channels > 2 {
+                4
+            } else {
+                2
+            },
             format,
             layout,
             total_samples,

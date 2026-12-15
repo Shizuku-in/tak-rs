@@ -1,6 +1,6 @@
 # tak-rs
 
-TAK lossless audio codec in safe Rust with no dependencies. Decodes TAK 1.x and 2.x and encodes TAK 2.x. Supports 8, 16 and 24-bit PCM at 8–192 kHz with up to six channels.
+TAK lossless audio codec in safe Rust with no dependencies. Encodes and decodes TAK 1.x and 2.x for 8, 16 and 24-bit PCM.
 
 ## Usage
 
@@ -13,7 +13,9 @@ target/release/tak decode output.tak -o restored.wav
 target/release/tak decode --start 44100 --samples 22050 output.tak -o clip.wav
 ```
 
-Use `encode --fast` for speed or `encode --high` for compression. Add `--threads 4` to encode four frames in parallel. The default is one thread.
+The default TAK 2.x encoder supports up to six channels at 8–192 kHz. Use `encode --legacy` for TAK 1.x mono or stereo at 8–96 kHz. Legacy files preserve speaker assignments only in the original WAV header.
+
+Use `--fast` for speed or `--high` for compression. Add `--threads 4` to encode four frames in parallel. The default is one thread.
 
 Full decodes check frame CRCs and any stored audio MD5. File encoding preserves up to 1 MiB of WAV metadata unless you pass `--no-wave`. Clips count samples per channel from zero and use a new WAV header.
 

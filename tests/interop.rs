@@ -123,16 +123,21 @@ fn interop() {
             check("rust.wav");
             fs::remove_file(dir.join("ref.tak")).unwrap();
         }
-        for level in [None, Some("--fast"), Some("--high")] {
-            let mut encoder = rust();
-            encoder.arg("encode").args(level);
-            if level == Some("--high") {
-                encoder.args(["--threads", "3"]);
+        for legacy in [false, true] {
+            if legacy && (channels > 2 || rate > 96000) {
+                continue;
             }
-            run(encoder, &["input.wav", "-o", "rust.tak"]);
-            run(reference(), &["-d", "rust.tak", "ref.wav"]);
-            check("ref.wav");
-            fs::remove_file(dir.join("rust.tak")).unwrap();
+            for flags in [&[][..], &["--fast"], &["--high", "--threads", "3"]] {
+                let mut encoder = rust();
+                encoder.arg("encode").args(flags);
+                if legacy {
+                    encoder.arg("--legacy");
+                }
+                run(encoder, &["input.wav", "-o", "rust.tak"]);
+                run(reference(), &["-d", "rust.tak", "ref.wav"]);
+                check("ref.wav");
+                fs::remove_file(dir.join("rust.tak")).unwrap();
+            }
         }
     }
     fs::remove_dir_all(dir).unwrap();

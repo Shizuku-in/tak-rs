@@ -17,7 +17,7 @@ use tak::{
 };
 
 const USAGE: &str =
-    "Usage: tak encode [--fast|--high] [--threads N] [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
+    "Usage: tak encode [--fast|--high] [--legacy] [--threads N] [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
        tak decode [--no-wave] [--recover] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
        tak decode --track N [--cue FILE] INPUT.tak -o TRACK.wav
        tak info INPUT.tak
@@ -26,6 +26,7 @@ const USAGE: &str =
        tak cue INPUT.tak
 
 Use - for stdin or stdout. --no-wave discards the original WAV metadata.
+--legacy writes TAK 1.x for mono or stereo at 8–96 kHz.
 --ignore-size reads PCM until EOF and requires a seekable output file.
 --recover replaces damaged audio frames with silence and requires an input file.
 --start and --samples count samples per channel, starting at zero.";
@@ -33,6 +34,7 @@ Use - for stdin or stdout. --no-wave discards the original WAV metadata.
 #[derive(Default)]
 struct Options {
     compression: Compression,
+    legacy: bool,
     threads: Option<u8>,
     no_wave: bool,
     ignore_size: bool,
@@ -63,6 +65,7 @@ fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
                 };
             }
             Some("--no-wave") => out.no_wave = true,
+            Some("--legacy") if cmd == "encode" => out.legacy = true,
             Some("--threads") if cmd == "encode" && out.threads.is_none() => {
                 out.threads = Some(
                     args.next()
@@ -154,8 +157,10 @@ fn encode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
     let config = EncoderConfig {
         format: header.format,
         compression: opt.compression,
+        legacy: opt.legacy,
         threads: opt.threads.unwrap_or(1),
-        layout: header.layout,
+        // TAK 1.x can preserve the layout only inside the original WAV header.
+        layout: if opt.legacy { None } else { header.layout },
         wave,
     };
     let tags = opt

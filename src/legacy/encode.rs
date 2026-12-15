@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use super::{Book, Filter, ORDERS, boundary, partitions, small_extra};
+use crate::{Compression, Format, StreamInfo, bits::Writer, frame, predict};
+
+struct Segment<'a> {
+    values: &'a [i32],
+    mode: u32,
+    extra: u32,
+    bits: usize,
+}
+
+impl Segment<'_> {
+    fn code(&self, emit: impl FnMut(u32, u32)) {
+        match self.mode {
+            0 => {}
+            1..=3 => small(emit, self.values, self.mode, self.extra),
+            _ => Book::new(self.mode).write(emit, self.values, self.extra),
+        }
+    }
+
+    fn write(&self, out: &mut Writer) {
+        self.code(|v, n| out.put(v, n));
+    }
+}
+
+fn small(mut emit: impl FnMut(u32, u32), values: &[i32], mode: u32, extra: u32) {
+    let pivot = 1 << (mode - 1);
+    for &v in values {
+        let x = v.unsigned_abs();
+        if x < pivot {
+            emit(if v < 0 { pivot + x } else { x + 1 }, mode);
+        } else {
+            emit(0, mode);
+            let n = x - pivot;
+            if n < 4 {
+                emit(1 << n, n + 1);
+            } else {
+                emit(0, 4);
+                emit(n - 4, extra);
+            }
+            emit(u32::from(v < 0), 1);
+        }
+    }
+}
+
+impl Book {
+    fn write(self, mut emit: impl FnMut(u32, u32), values: &[i32], extra: u32) {
+        for &v in values {
+            let sign = u32::from(v < 0);
+            let x = (v ^ (v >> 31)) as u32;
+            if x < self.short / 2 {
+                emit(x * 2 + sign, self.width);
+            } else if x < self.base {
+                emit(x + self.short / 2, self.width);
+                emit(sign, 1);
+            } else {
+                let tail = x - self.base;
+                emit(self.start + tail % self.stride, self.width);
+                emit(sign, 1);
+                let q = tail / self.stride;
+                if q < 9 {
+                    emit(1 << q, q + 1);
+                } else {
+                    emit(0, 9);
+                    emit(q - 9, extra);
+                }
+            }
+        }
+    }
+}
+
+fn segment(values: &[i32], peak: u32, split: bool) -> Segment<'_> {
+    let sum: u64 = values.iter().map(|v| u64::from(v.unsigned_abs())).sum();
+    if sum == 0 {
+        return Segment {
+            mode: 0,
+            bits: 0,
+            values,
+            extra: 0,
+        };
+    }
+    let mean = |sum: u64| (sum / values.len() as u64).max(1);
+    let start = |sum| (2 * mean(sum).ilog2()).clamp(1, 45);
+    let first = start(sum);
+    // A few large impulses may be cheaper as escapes. Include the modes
+    // for the quieter samples, charging every candidate for all values.
+    let cutoff = 8 * mean(sum);
+    let mut low = first;
+    if first > 1 && u64::from(peak) > cutoff {
+        let quiet = values
+            .iter()
+            .map(|v| u64::from(v.unsigned_abs()))
+            .filter(|&v| v <= cutoff)
+            .sum();
+        if quiet < sum / 2 {
+            low = start(quiet);
+        }
+    }
+    (first..first + 6)
+        .chain(low..first.min(low + 6))
+        .filter_map(|mode| {
+            let extra = if mode <= 3 {
+                small_extra(1 << (mode - 1), peak)
+            } else {
+                let extra = Book::new(mode).extra(peak);
+                if !split && extra > 18 {
+                    return None;
+                }
+                extra
+            };
+            let mut segment = Segment {
+                values,
+                mode,
+                extra,
+                bits: 0,
+            };
+            let mut bits = 0;
+            segment.code(|_, n| bits += n as usize);
+            segment.bits = bits;
+            Some(segment)
+        })
+        .min_by_key(|s| s.bits)
+        .unwrap()
+}
+
+fn modes(out: &mut Writer, parts: &[Segment]) {
+    let min = parts.iter().map(|s| s.mode).min().unwrap();
+    let max = parts.iter().map(|s| s.mode).max().unwrap();
+    let width = (32 - (max - min).leading_zeros()).max(1);
+    let mut delta = Writer::default();
+    delta.put(1, 2);
+    delta.put(parts[0].mode, 6);
+    for pair in parts.windows(2) {
+        let n = pair[0].mode.abs_diff(pair[1].mode);
+        if n >= 9 {
+            delta.put(0, 9);
+            delta.put(pair[1].mode, 6);
+        } else {
+            delta.put(1 << n, n + 1);
+            if n != 0 {
+                delta.put(u32::from(pair[1].mode < pair[0].mode), 1);
+            }
+        }
+    }
+    if delta.bit_len() < 11 + parts.len() * width as usize {
+        out.append(&delta);
+    } else {
+        out.put(0, 2);
+        out.put(min, 6);
+        out.put(width - 1, 3);
+        for p in parts {
+            out.put(p.mode - min, width);
+        }
+    }
+}
+
+fn residual(out: &mut Writer, values: &[i32], format: Format) {
+    let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap();
+    let full = segment(values, peak, false);
+    let parts = partitions(values.len(), format);
+    if parts.len() >= 2 && peak != 0 {
+        let bits = 32 - peak.leading_zeros();
+        let parts: Vec<_> = parts
+            .map(|range| segment(&values[range], 1 << bits, true))
+            .collect();
+        let mut header = Writer::default();
+        modes(&mut header, &parts);
+        header.put(bits, 5);
+        let cost = header.bit_len() + parts.iter().map(|p| p.bits).sum::<usize>();
+        if cost < 11 + full.bits {
+            out.put(1, 1);
+            out.append(&header);
+            for p in parts {
+                p.write(out);
+            }
+            return;
+        }
+    }
+    out.put(0, 1);
+    out.put(full.mode, 6);
+    if full.mode != 0 {
+        out.put(full.extra + if full.mode <= 3 { 1 } else { 10 }, 5);
+        full.write(out);
+    }
+}
+
+fn warmup(out: &mut Writer, values: &[i32], format: Format) {
+    let mut selected = vec![0; values.len()];
+    let order = frame::best_order(&mut values.to_vec(), &mut selected, 2);
+    out.put(order as u32, 2);
+    residual(out, &selected, format);
+}
+
+impl Filter {
+    fn write(&self, out: &mut Writer) {
+        let order = self.taps.len();
+        out.put(10 - self.frac, 3);
+        if order >= 12 {
+            out.put(0, 1);
+        }
+        let width = |group: &[i32; 4]| {
+            let mask = group.iter().fold(0, |m, &k| m | (k ^ (k >> 31)) as u32);
+            33 - mask.leading_zeros()
+        };
+        let groups = self.taps.as_chunks::<4>().0;
+        let max = groups.iter().map(width).max().unwrap();
+        let delta = if groups.iter().all(|g| max - width(g) < 4) {
+            2
+        } else {
+            3
+        };
+        if order > 16 {
+            out.put(max, 4);
+            out.put(delta - 2, 1);
+        }
+        for group in groups {
+            let w = if order > 16 {
+                let drop = (max - width(group)).min((1 << delta) - 1);
+                out.put(drop, delta);
+                max - drop
+            } else {
+                let w = width(group);
+                out.put(w, 4);
+                w
+            };
+            for &tap in group {
+                out.put(tap as u32, w);
+            }
+        }
+    }
+}
+
+fn block(values: &[i32], format: Format, level: Compression) -> Writer {
+    let mut direct = Writer::default();
+    direct.put(0, 1);
+    warmup(&mut direct, values, format);
+    let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap();
+    if peak == 0 || values.len() < 64 {
+        return direct;
+    }
+    let limit = match level {
+        Compression::Fast => 16,
+        Compression::Balanced => 64,
+        Compression::High => 256,
+    };
+    // Codec 0 stores the taps directly. Keep a short candidate in each
+    // search, since scaling high-resolution samples can hurt long filters.
+    let mut models = [const { (f64::INFINITY, Vec::new()) }; 3];
+    predict::lpc(values, limit.min(values.len() / 16), |taps, energy| {
+        if !ORDERS.contains(&taps.len()) {
+            return;
+        }
+        let group = match taps.len() {
+            ..=16 => 0,
+            17..=64 => 1,
+            _ => 2,
+        };
+        let cost = values.len() as f64 * 0.5 * energy.log2() + 12.0 * taps.len() as f64;
+        let (best, selected) = &mut models[group];
+        if cost < *best {
+            *best = cost;
+            selected.clear();
+            selected.extend_from_slice(taps);
+        }
+    });
+    let shift = (32 - peak.leading_zeros()).saturating_sub(13);
+    let mut best = direct;
+    for (_, model) in models {
+        if model.is_empty() {
+            continue;
+        }
+        let order = model.len();
+        let taps: Vec<_> = model
+            .iter()
+            .rev()
+            .map(|&k| (-1024.0 * k).round() as i32)
+            .collect();
+        if taps.iter().any(|&k| !(-16384..16384).contains(&k)) {
+            continue;
+        }
+        let filter = Filter {
+            shift,
+            frac: 10,
+            taps,
+        };
+        let mut candidate = Writer::default();
+        candidate.put(1, 1);
+        candidate.put(shift, 4);
+        candidate.put(ORDERS.iter().position(|&n| n == order).unwrap() as u32, 4);
+        warmup(&mut candidate, &values[..order], format);
+        filter.write(&mut candidate);
+        let history: Vec<_> = values.iter().map(|&x| filter.input(x)).collect();
+        let errors: Vec<_> = history
+            .windows(order)
+            .zip(&values[order..])
+            .map(|(w, &v)| filter.predict(w) - v)
+            .collect();
+        residual(&mut candidate, &errors, format);
+        if candidate.bit_len() < best.bit_len() {
+            best = candidate;
+        }
+    }
+    best
+}
+
+fn channel(out: &mut Writer, values: &[i32], format: Format, level: Compression) {
+    out.put(0, 1); // No channel-wide prefilter.
+    let full = block(values, format, level);
+    if level != Compression::Fast && values.len() >= 1024 && full.bit_len() > 32 {
+        let rate = format.rate as usize;
+        let index = (values.len() * 128 + rate / 2) / rate;
+        let cut = boundary(index, rate, 256, 8);
+        if index < 64 && cut >= 64 && cut + 64 <= values.len() {
+            let left = block(&values[..cut], format, level);
+            let right = block(&values[cut..], format, level);
+            if left.bit_len() + right.bit_len() + 6 < full.bit_len() {
+                out.put(1, 3);
+                out.put(index as u32, 6);
+                out.append(&left);
+                out.append(&right);
+                return;
+            }
+        }
+    }
+    out.put(0, 3);
+    out.append(&full);
+}
+
+pub fn encode(
+    info: StreamInfo,
+    planes: &mut [Vec<i32>],
+    shifts: &[u32],
+    level: Compression,
+) -> Writer {
+    let mut out = Writer::default();
+    for p in &mut *planes {
+        frame::difference(p, 1);
+    }
+    let first = if let [left, right] = planes {
+        let mode = frame::decorrelate(left, right);
+        out.put([0, 3, 4, 5][mode as usize], 3);
+        usize::from(mode == 2)
+    } else {
+        0
+    };
+    for i in 0..planes.len() {
+        let c = i ^ first;
+        let shift = shifts[c];
+        out.put_shift(shift);
+        out.put(planes[c][0] as u32, info.format.bits - shift);
+        channel(&mut out, &planes[c][1..], info.format, level);
+    }
+    out
+}

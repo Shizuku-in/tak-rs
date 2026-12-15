@@ -5,6 +5,9 @@ use crate::Error::InvalidData;
 use crate::{Format, Result, StreamInfo, bits::Reader, frame::integrate};
 use std::io::Read;
 
+mod encode;
+pub use encode::encode;
+
 fn signed(r: &mut Reader<impl Read>, x: i32) -> Result<i32> {
     Ok(if r.get(1)? == 1 { -x } else { x })
 }
@@ -49,6 +52,57 @@ fn ceil_log(x: u32) -> u32 {
     (32 - x.saturating_sub(1).leading_zeros()).max(1)
 }
 
+fn small_extra(pivot: u32, limit: u32) -> u32 {
+    match limit.saturating_sub(pivot + 3) {
+        0 => 0,
+        n => ceil_log(n),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Book {
+    width: u32,
+    start: u32,
+    short: u32,
+    base: u32,
+    stride: u32,
+}
+
+impl Book {
+    fn new(mode: u32) -> Self {
+        // Prefix width, unary start, short-code count, first tail and stride.
+        let (width, start, short, base, stride) = match mode {
+            4 => (3, 6, 4, 4, 2),
+            5 => (4, 14, 10, 9, 2),
+            6 => (4, 12, 4, 10, 4),
+            _ => {
+                let s = (mode - 7) / 2;
+                if mode % 2 == 1 {
+                    (5 + s, 28 << s, 22 << s, 17 << s, 4 << s)
+                } else {
+                    (5 + s, 26 << s, 12 << s, 20 << s, 6 << s)
+                }
+            }
+        };
+        Self {
+            width,
+            start,
+            short,
+            base,
+            stride,
+        }
+    }
+
+    fn extra(self, limit: u32) -> u32 {
+        let escape = self.base + 9 * self.stride;
+        if limit < escape + self.stride {
+            0
+        } else {
+            ceil_log((limit - escape) / self.stride + 1)
+        }
+    }
+}
+
 fn segment(
     r: &mut Reader<impl Read>,
     values: &mut [i32],
@@ -66,13 +120,10 @@ fn segment(
     let limit: u32 = if bits == 0 { 0 } else { 1 << bits };
     if mode <= 3 {
         let pivot = 1i32 << (mode - 1);
-        let max = limit.saturating_sub(pivot as u32 + 3);
         let width = if !split {
             bits
-        } else if max == 0 {
-            1
         } else {
-            1 + ceil_log(max)
+            1 + small_extra(pivot as u32, limit)
         };
         if width == 0 {
             return Err(InvalidData("invalid legacy residual width"));
@@ -93,28 +144,19 @@ fn segment(
         }
         return Ok(());
     }
-    // Prefix width, unary start, short-code count, first tail and stride.
-    let (width, start, short, base, stride) = match mode {
-        4 => (3, 6, 4, 4, 2),
-        5 => (4, 14, 10, 9, 2),
-        6 => (4, 12, 4, 10, 4),
-        _ => {
-            let s = (mode - 7) / 2;
-            if mode % 2 == 1 {
-                (5 + s, 28 << s, 22 << s, 17 << s, 4 << s)
-            } else {
-                (5 + s, 26 << s, 12 << s, 20 << s, 6 << s)
-            }
-        }
-    };
-    let escape = base + 9 * stride;
+    let book = Book::new(mode);
+    let Book {
+        width,
+        start,
+        short,
+        base,
+        stride,
+    } = book;
     let extra = if !split {
         bits.checked_sub(10)
             .ok_or(InvalidData("invalid legacy escape width"))?
-    } else if limit < escape + stride {
-        0
     } else {
-        ceil_log((limit - escape) / stride + 1)
+        book.extra(limit)
     };
     for v in values {
         let (x, sign) = r.prefix(width, short)?;
@@ -177,6 +219,10 @@ fn residual(r: &mut Reader<impl Read>, values: &mut [i32], format: Format) -> Re
     }
     Ok(())
 }
+
+const ORDERS: [usize; 16] = [
+    4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256,
+];
 
 struct Filter {
     shift: u32,
@@ -291,9 +337,7 @@ fn channel(
             warmup(r, part, info.format)?;
         } else {
             let s = r.get(4)?;
-            let order = [
-                4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256,
-            ][r.get(4)? as usize];
+            let order = ORDERS[r.get(4)? as usize];
             if order >= part.len() {
                 return Err(InvalidData("short legacy predictor"));
             }

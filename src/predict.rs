@@ -134,13 +134,10 @@ fn autocorrelation(values: &[i32], limit: usize) -> [f64; MAX_ORDER + 1] {
 }
 
 // Levinson-Durbin gives an error estimate at every supported order in one pass.
-fn fit(values: &[i32], limit: usize, first: bool) -> ([i32; MAX_ORDER], usize) {
+pub fn lpc(values: &[i32], limit: usize, mut visit: impl FnMut(&[f64], f64)) {
     let corr = autocorrelation(values, limit);
-    let mut reflection = [0; MAX_ORDER];
     let mut taps = [0.0; MAX_ORDER];
     let mut energy = corr[0];
-    let mut best = 0;
-    let mut score = f64::INFINITY;
     for i in 0..limit {
         if energy <= 0.0 {
             break;
@@ -157,6 +154,17 @@ fn fit(values: &[i32], limit: usize, first: bool) -> ([i32; MAX_ORDER], usize) {
         }
         taps[i] = k;
         energy *= 1.0 - k * k;
+        visit(&taps[..=i], energy);
+    }
+}
+
+fn fit(values: &[i32], limit: usize, first: bool) -> ([i32; MAX_ORDER], usize) {
+    let mut reflection = [0; MAX_ORDER];
+    let mut best = 0;
+    let mut score = f64::INFINITY;
+    lpc(values, limit, |taps, energy| {
+        let i = taps.len() - 1;
+        let k = taps[i];
         let scale = if i < 2 { 512 } else { 64 };
         let q = ((k * f64::from(scale)).round() as i32).clamp(-scale, scale - 1);
         reflection[i] = q * (512 / scale);
@@ -169,7 +177,7 @@ fn fit(values: &[i32], limit: usize, first: bool) -> ([i32; MAX_ORDER], usize) {
                 best = index;
             }
         }
-    }
+    });
     (reflection, best)
 }
 

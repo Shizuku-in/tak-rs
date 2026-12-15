@@ -29,9 +29,11 @@ pub struct EncoderConfig {
     pub format: Format,
     /// Compression effort for each frame.
     pub compression: Compression,
+    /// Write TAK 1.x codec 0 for mono or stereo at 8–96 kHz. Defaults to TAK 2.x.
+    pub legacy: bool,
     /// Frames to compress concurrently. The default of 1 uses only the calling thread.
     pub threads: u8,
-    /// Significant bits and speaker assignments, if known.
+    /// Significant bits and speaker assignments for TAK 2.x.
     pub layout: Option<PcmLayout>,
     /// Original WAV bytes to store alongside the audio.
     pub wave: Option<WaveMetadata>,
@@ -42,6 +44,7 @@ impl From<Format> for EncoderConfig {
         Self {
             format,
             compression: Compression::default(),
+            legacy: false,
             threads: 1,
             layout: None,
             wave: None,
@@ -112,6 +115,7 @@ impl<W: Write> Encoder<W> {
             config.layout,
             total_samples,
             config.compression,
+            config.legacy,
         )?;
         let mut encoder = Self {
             output,

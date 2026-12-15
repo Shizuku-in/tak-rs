@@ -133,12 +133,62 @@ fn surround_uses_a_later_channel_to_predict_scaled_and_delayed_copies() {
 }
 
 #[test]
+fn legacy_encoding_preserves_full_scale_stereo_and_a_raw_tail() {
+    let mut config = tak::EncoderConfig::from(Format { bits: 24, ..PCM });
+    config.legacy = true;
+    config.compression = tak::Compression::High;
+    let mut encoder = Encoder::new(Cursor::new(Vec::new()), config).unwrap();
+    let size = encoder.info().frame_samples();
+    let pcm: Vec<_> = (0..size + 7)
+        .flat_map(|i| {
+            let v = match i % 251 {
+                0 => -8388608,
+                1 => 8388607,
+                _ => (i % 37) as i32 * 51033,
+            };
+            [v, !v]
+        })
+        .collect();
+    encoder.write_samples(&pcm).unwrap();
+    let bytes = encoder.finish().unwrap().into_inner();
+    let mut decoder = Decoder::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(decoder.info().codec, 0);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &pcm[..2 * size]);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &pcm[2 * size..]);
+    decoder.seek((size + 2) as u64).unwrap();
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &pcm[2 * size + 4..]);
+}
+
+#[test]
+fn isolated_impulses_do_not_force_wide_codes_for_silence() {
+    let mut samples = vec![0; 4096];
+    for (i, sample) in samples.iter_mut().step_by(73).enumerate() {
+        *sample = if i % 2 == 0 { -8388608 } else { 8388607 };
+    }
+    let format = Format {
+        channels: 1,
+        bits: 24,
+        ..PCM
+    };
+    for legacy in [false, true] {
+        let mut config = tak::EncoderConfig::from(format);
+        config.legacy = legacy;
+        let mut encoder = Encoder::streaming(Vec::new(), config, 4096).unwrap();
+        encoder.write_samples(&samples).unwrap();
+        let bytes = encoder.finish().unwrap();
+        assert!(bytes.len() < samples.len() / 2);
+        assert_eq!(tak::decode(&bytes).unwrap().samples, samples);
+    }
+}
+
+#[test]
 fn encoding_rejects_incompatible_sample_rates_before_writing() {
-    for rate in [7999, 192001] {
+    for (rate, legacy) in [(7999, false), (192001, false), (96001, true)] {
         let mut output = Vec::new();
-        let format = Format { rate, ..PCM };
+        let mut config = tak::EncoderConfig::from(Format { rate, ..PCM });
+        config.legacy = legacy;
         assert!(matches!(
-            Encoder::streaming(&mut output, format, 1),
+            Encoder::streaming(&mut output, config, 1),
             Err(Error::Unsupported(_))
         ));
         assert!(output.is_empty());
