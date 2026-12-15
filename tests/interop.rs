@@ -34,7 +34,14 @@ fn signal(rate: u32, channels: usize, bits: u32) -> Audio {
     let peak = 1i32 << (bits - 1);
     let mut seed = 233u32;
     let mut samples = Vec::new();
-    for i in 0..16391 {
+    // At 44.1 kHz, --high ends with 256 samples for both codecs 2 and 4.
+    // Only 255 remain for the delayed channel, one short of TAKC's FIR limit.
+    let len = if rate == 44100 {
+        3 * (44100 / 8) + 256
+    } else {
+        16391
+    };
+    for i in 0..len {
         let a = match i {
             0..1200 => 0,
             1200..4096 => (i % 256 - 128) * (peak / 128),
@@ -49,7 +56,7 @@ fn signal(rate: u32, channels: usize, bits: u32) -> Audio {
             // Exercise cross-channel prediction at full scale and across a delay.
             let right = match i {
                 8192..12288 => a / 2,
-                12288.. if channels == 2 => samples[samples.len() - 13],
+                12288.. => samples[samples.len() - 1 - 6 * channels],
                 _ if i % 503 == 0 => peak - 1,
                 _ => a / 2,
             };

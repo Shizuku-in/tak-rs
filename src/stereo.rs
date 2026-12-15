@@ -135,8 +135,11 @@ fn fir<const N: usize>(x: &[i32], y: &[i32]) -> Filter {
     }
 }
 
-pub fn filters(x: &[i32], y: &[i32]) -> [Filter; 3] {
-    [weighted(x, y), fir::<8>(x, y), fir::<16>(x, y)]
+pub fn filters(x: &[i32], y: &[i32]) -> impl Iterator<Item = Filter> {
+    // TAKC 2.3.3 checks the length after the separately coded first sample.
+    let single = (x.len() >= 64).then(|| weighted(x, y));
+    let centered = (x.len() >= 256).then(|| [fir::<8>(x, y), fir::<16>(x, y)]);
+    single.into_iter().chain(centered.into_iter().flatten())
 }
 
 pub fn restore_pair(
@@ -217,4 +220,14 @@ pub fn decode(
     }
     let mode = r.get(3)?;
     restore_pair(r, &mut left[start..], &mut right[start..], mode)
+}
+
+#[test]
+fn pair_filters_respect_takc_minimum_lengths() {
+    let ramp: Vec<_> = (0..257).collect();
+    let offered = |len, mode| filters(&ramp[1..len], &ramp[..len - 1]).any(|f| f.mode == mode);
+    for (len, mode) in [(64, 4), (256, 6)] {
+        assert!(!offered(len, mode));
+        assert!(offered(len + 1, mode));
+    }
 }

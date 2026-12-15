@@ -108,7 +108,7 @@ fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
         if planes.len() != 2 || duplicate {
             continue;
         }
-        if order <= 1 && planes[0].len() >= 128 {
+        if order <= 1 {
             for source in 0..2 {
                 let x = &planes[source][1..];
                 let y = &planes[1 - source][1..];

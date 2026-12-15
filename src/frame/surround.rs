@@ -76,7 +76,7 @@ fn search(planes: &[Vec<i32>], rate: u32) -> Vec<Trial> {
                     trials.push(Trial::new(channel, source, 3, bits));
                 }
             }
-            if x.len() >= 127 && x != y {
+            if x != y {
                 for filter in stereo::filters(x, y) {
                     let bits = cost(&filter.errors) + filter.header.bit_len();
                     if bits < best.bits {
