@@ -11,63 +11,161 @@ struct Segment<'a> {
 }
 
 impl Segment<'_> {
-    fn code(&self, emit: impl FnMut(u32, u32)) {
+    fn write(&self, out: &mut Writer) {
         match self.mode {
             0 => {}
-            1..=3 => small(emit, self.values, self.mode, self.extra),
-            _ => Book::new(self.mode).write(emit, self.values, self.extra),
+            1..=3 => small(out, self.values, self.mode, self.extra),
+            _ => Book::new(self.mode).write(out, self.values, self.extra),
         }
-    }
-
-    fn write(&self, out: &mut Writer) {
-        self.code(|v, n| out.put(v, n));
     }
 }
 
-fn small(mut emit: impl FnMut(u32, u32), values: &[i32], mode: u32, extra: u32) {
+fn small(out: &mut Writer, values: &[i32], mode: u32, extra: u32) {
     let pivot = 1 << (mode - 1);
     for &v in values {
         let x = v.unsigned_abs();
         if x < pivot {
-            emit(if v < 0 { pivot + x } else { x + 1 }, mode);
+            out.put(if v < 0 { pivot + x } else { x + 1 }, mode);
         } else {
-            emit(0, mode);
+            out.put(0, mode);
             let n = x - pivot;
             if n < 4 {
-                emit(1 << n, n + 1);
+                out.put(1 << n, n + 1);
             } else {
-                emit(0, 4);
-                emit(n - 4, extra);
+                out.put(0, 4);
+                out.put(n - 4, extra);
             }
-            emit(u32::from(v < 0), 1);
+            out.put(u32::from(v < 0), 1);
         }
     }
 }
 
 impl Book {
-    fn write(self, mut emit: impl FnMut(u32, u32), values: &[i32], extra: u32) {
+    fn write(self, out: &mut Writer, values: &[i32], extra: u32) {
         for &v in values {
             let sign = u32::from(v < 0);
             let x = (v ^ (v >> 31)) as u32;
             if x < self.short / 2 {
-                emit(x * 2 + sign, self.width);
+                out.put(x * 2 + sign, self.width);
             } else if x < self.base {
-                emit(x + self.short / 2, self.width);
-                emit(sign, 1);
+                out.put(x + self.short / 2, self.width);
+                out.put(sign, 1);
             } else {
                 let tail = x - self.base;
-                emit(self.start + tail % self.stride, self.width);
-                emit(sign, 1);
+                out.put(self.start + tail % self.stride, self.width);
+                out.put(sign, 1);
                 let q = tail / self.stride;
                 if q < 9 {
-                    emit(1 << q, q + 1);
+                    out.put(1 << q, q + 1);
                 } else {
-                    emit(0, 9);
-                    emit(q - 9, extra);
+                    out.put(0, 9);
+                    out.put(q - 9, extra);
                 }
             }
         }
     }
+}
+
+// Each of six 20-bit lanes holds a 12-bit length and an 8-bit escape count.
+// The escape payload width depends on the peak and is charged after summing.
+const fn costs(first: u32, z: u32) -> u128 {
+    let mut lengths = 0;
+    let mut i = 0;
+    while i < 6 {
+        let mode = first + i;
+        let (bits, escape) = if mode <= 3 {
+            let x = (z >> 1) + (z & 1);
+            let pivot = 1 << (mode - 1);
+            if x < pivot {
+                (mode, false)
+            } else if x < pivot + 4 {
+                (mode + 2 + x - pivot, false)
+            } else {
+                (mode + 5, true)
+            }
+        } else {
+            let book = Book::new(mode);
+            let x = z >> 1;
+            if x < book.base {
+                (book.width + (x >= book.short / 2) as u32, false)
+            } else {
+                let q = (x - book.base) / book.stride;
+                (book.width + 1 + if q < 9 { q + 1 } else { 9 }, q >= 9)
+            }
+        };
+        lengths |= (bits as u128) << (i * 20);
+        lengths |= (escape as u128) << (i * 20 + 12);
+        i += 1;
+    }
+    lengths
+}
+
+static COSTS: [[u128; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
+    let mut row = 0;
+    while row < table.len() {
+        let mut z = 0;
+        while z < table[row].len() {
+            table[row][z] = costs(row as u32 + 1, z as u32);
+            z += 1;
+        }
+        row += 1;
+    }
+    table
+};
+
+fn escape_width(mode: u32, peak: u32) -> u32 {
+    if mode <= 3 {
+        small_extra(1 << (mode - 1), peak)
+    } else {
+        Book::new(mode).extra(peak)
+    }
+}
+
+fn trial(values: &[i32], first: u32, peak: u32, split: bool) -> Segment<'_> {
+    // Each pair above mode 7 adds one bit to the prefix and doubles its stride.
+    let shift = first.saturating_sub(7) / 2;
+    let base = first - 2 * shift;
+    let table = &COSTS[(base - 1) as usize];
+    let mut lengths = 0;
+    let mut escapes = 0;
+    // Up to 18 bits per value before the prefix shift and escape payload.
+    const MASK: u128 = ((1 << 120) - 1) / 0xfffff * 0xfff;
+    for chunk in values.chunks(192) {
+        let mut total = 0;
+        for &v in chunk {
+            let z = ((v << 1) ^ (v >> 31)) as u32 >> shift;
+            total += table
+                .get(z as usize)
+                .copied()
+                .unwrap_or_else(|| costs(base, z));
+        }
+        lengths += total & MASK;
+        escapes += (total & !MASK) >> 12;
+    }
+    let mut best = Segment {
+        values,
+        mode: 0,
+        extra: 0,
+        bits: usize::MAX,
+    };
+    for mode in first..first + 6 {
+        let extra = escape_width(mode, peak);
+        let bits = (lengths as usize & 0xfffff)
+            + (escapes as usize & 0xfffff) * extra as usize
+            + shift as usize * values.len();
+        if bits < best.bits && (split || mode <= 3 || extra <= 18) {
+            best = Segment {
+                values,
+                mode,
+                extra,
+                bits,
+            };
+        }
+        lengths >>= 20;
+        escapes >>= 20;
+    }
+    best
 }
 
 fn segment(values: &[i32], peak: u32, split: bool) -> Segment<'_> {
@@ -86,7 +184,7 @@ fn segment(values: &[i32], peak: u32, split: bool) -> Segment<'_> {
     // A few large impulses may be cheaper as escapes. Include the modes
     // for the quieter samples, charging every candidate for all values.
     let cutoff = 8 * mean(sum);
-    let mut low = first;
+    let normal = trial(values, first, peak, split);
     if first > 1 && u64::from(peak) > cutoff {
         let quiet = values
             .iter()
@@ -94,34 +192,13 @@ fn segment(values: &[i32], peak: u32, split: bool) -> Segment<'_> {
             .filter(|&v| v <= cutoff)
             .sum();
         if quiet < sum / 2 {
-            low = start(quiet);
+            let alternate = trial(values, start(quiet), peak, split);
+            if alternate.bits < normal.bits {
+                return alternate;
+            }
         }
     }
-    (first..first + 6)
-        .chain(low..first.min(low + 6))
-        .filter_map(|mode| {
-            let extra = if mode <= 3 {
-                small_extra(1 << (mode - 1), peak)
-            } else {
-                let extra = Book::new(mode).extra(peak);
-                if !split && extra > 18 {
-                    return None;
-                }
-                extra
-            };
-            let mut segment = Segment {
-                values,
-                mode,
-                extra,
-                bits: 0,
-            };
-            let mut bits = 0;
-            segment.code(|_, n| bits += n as usize);
-            segment.bits = bits;
-            Some(segment)
-        })
-        .min_by_key(|s| s.bits)
-        .unwrap()
+    normal
 }
 
 fn modes(out: &mut Writer, parts: &[Segment]) {
@@ -424,6 +501,32 @@ pub fn encode(
         out.append(&channel(&planes[c][1..], info.format, level));
     }
     out
+}
+
+#[test]
+fn packed_costs_match_legacy_codes_across_escape_boundaries() {
+    let values: Vec<_> = (-257..=257)
+        .chain([-(1 << 26), (1 << 26) - 1])
+        .cycle()
+        .take(4097)
+        .collect();
+    for first in 1..=45 {
+        let best = trial(&values, first, 1 << 27, true);
+        let expected = (first..first + 6)
+            .map(|mode| {
+                let mut writer = Writer::default();
+                Segment {
+                    mode,
+                    extra: escape_width(mode, 1 << 27),
+                    ..best
+                }
+                .write(&mut writer);
+                (writer.bit_len(), mode)
+            })
+            .min()
+            .unwrap();
+        assert_eq!((best.bits, best.mode), expected);
+    }
 }
 
 #[test]

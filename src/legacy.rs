@@ -69,7 +69,7 @@ struct Book {
 }
 
 impl Book {
-    fn new(mode: u32) -> Self {
+    const fn new(mode: u32) -> Self {
         // Prefix width, unary start, short-code count, first tail and stride.
         let (width, start, short, base, stride) = match mode {
             4 => (3, 6, 4, 4, 2),
