@@ -115,6 +115,11 @@ impl<R: Read> Decoder<R> {
 }
 
 impl<R: Read + Seek> Decoder<R> {
+    /// Read trailing APEv2 metadata without changing the current audio position.
+    pub fn read_tags(&mut self) -> Result<Option<crate::ApeTag>> {
+        crate::ApeTag::read(&mut self.input)
+    }
+
     /// Seek to an exact sample per channel. The next frame starts at that
     /// sample. Seeking to zero restarts MD5 verification. Other seeks check
     /// frame CRCs only, since some of the audio may have been skipped.

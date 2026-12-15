@@ -11,12 +11,19 @@ use std::{
     io::{self, BufWriter, Read, Seek, Write},
     process::ExitCode,
 };
-use tak::{Decoder, Encoder, EncoderConfig, Error::InvalidInput, Result};
+use tak::{
+    ApeItem, ApeTag, ApeValue, Decoder, Encoder, EncoderConfig, Error::InvalidInput, Result,
+    cue_tracks,
+};
 
-const USAGE: &str = "Usage: tak encode [--no-wave] [--ignore-size] INPUT.wav -o OUTPUT.tak
+const USAGE: &str =
+    "Usage: tak encode [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
        tak decode [--no-wave] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
+       tak decode --track N [--cue FILE] INPUT.tak -o TRACK.wav
        tak info INPUT.tak
        tak verify INPUT.tak
+       tak tags INPUT.tak
+       tak cue INPUT.tak
 
 Use - for stdin or stdout. --no-wave discards the original WAV metadata.
 --ignore-size reads PCM until EOF and requires a seekable output file.
@@ -28,6 +35,8 @@ struct Options {
     ignore_size: bool,
     start: u64,
     samples: Option<u64>,
+    cue: Option<OsString>,
+    track: Option<u8>,
 }
 
 fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
@@ -44,10 +53,43 @@ fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
             Some("--ignore-size") if cmd == "encode" => out.ignore_size = true,
             Some("--start") if cmd == "decode" => out.start = number()?,
             Some("--samples") if cmd == "decode" => out.samples = Some(number()?),
+            Some("--cue") => {
+                out.cue = Some(
+                    args.next()
+                        .ok_or(InvalidInput("expected a CUE path"))?
+                        .clone(),
+                )
+            }
+            Some("--track") if cmd == "decode" => {
+                let n = number()?;
+                if !(1..=255).contains(&n) {
+                    return Err(InvalidInput("invalid track number"));
+                }
+                out.track = Some(n as u8);
+            }
             _ => return Err(InvalidInput(USAGE)),
         }
     }
+    if out.track.is_some() && (out.start != 0 || out.samples.is_some()) {
+        return Err(InvalidInput(
+            "--track cannot be combined with a sample range",
+        ));
+    }
+    if cmd == "decode" && out.cue.is_some() && out.track.is_none() {
+        return Err(InvalidInput("decoding with --cue requires --track"));
+    }
     Ok(out)
+}
+
+fn read_cue(path: &OsStr) -> Result<String> {
+    let mut sheet = String::new();
+    File::open(path)?
+        .take(ApeTag::MAX_SIZE as u64 + 1)
+        .read_to_string(&mut sheet)?;
+    if sheet.len() > ApeTag::MAX_SIZE - 64 {
+        return Err(InvalidInput("cue sheet too large"));
+    }
+    Ok(sheet)
 }
 
 fn open_input(path: &OsStr) -> Result<Box<dyn Read>> {
@@ -68,7 +110,8 @@ fn create_output(path: &OsStr, write: impl FnOnce(&mut File) -> Result<()>) -> R
     result
 }
 
-fn encode(input: &OsStr, output: &OsStr, preserve: bool, ignore_size: bool) -> Result<()> {
+fn encode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
+    let ignore_size = opt.ignore_size;
     let (header, wave, mut source): (_, _, Box<dyn Read>) = if input == "-" {
         let mut stdin = io::stdin().lock();
         (
@@ -79,7 +122,7 @@ fn encode(input: &OsStr, output: &OsStr, preserve: bool, ignore_size: bool) -> R
     } else {
         let mut file = File::open(input)?;
         let header = wave::Header::read(&mut file, ignore_size)?;
-        let wave = if preserve && !ignore_size {
+        let wave = if !opt.no_wave && !ignore_size {
             header.metadata(&mut file)?
         } else {
             None
@@ -91,28 +134,106 @@ fn encode(input: &OsStr, output: &OsStr, preserve: bool, ignore_size: bool) -> R
         layout: header.layout,
         wave,
     };
+    let tags = opt
+        .cue
+        .map(|path| read_cue(&path))
+        .transpose()?
+        .map(|sheet| ApeTag {
+            items: vec![ApeItem {
+                key: "CUESHEET".into(),
+                value: ApeValue::Text(sheet),
+                read_only: false,
+            }],
+            read_only: false,
+        });
     if output == "-" {
         let len = header.samples.ok_or(InvalidInput(
             "encoding to stdout requires a known WAV data size",
         ))?;
         let encoder = Encoder::streaming(BufWriter::new(io::stdout().lock()), config, len)?;
-        header.encode(&mut source, encoder)
+        header.encode(&mut source, encoder, tags.as_ref())
     } else {
         create_output(output, |file| {
             let encoder = Encoder::new(BufWriter::new(file), config)?;
-            header.encode(&mut source, encoder)
+            header.encode(&mut source, encoder, tags.as_ref())
         })
     }
 }
 
-fn decode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
+fn select_track(opt: &mut Options, info: tak::StreamInfo, tags: Option<ApeTag>) -> Result<()> {
+    let Some(number) = opt.track else {
+        return Ok(());
+    };
+    let external = opt.cue.as_deref().map(read_cue).transpose()?;
+    let sheet = external
+        .as_deref()
+        .or_else(|| tags.as_ref()?.text("CUESHEET"))
+        .ok_or(InvalidInput("no cue sheet found"))?;
+    let track = cue_tracks(sheet, info)?
+        .into_iter()
+        .find(|t| t.number == number)
+        .ok_or(InvalidInput("track not found"))?;
+    opt.start = track.start;
+    opt.samples = track.end.map(|end| end - track.start);
+    opt.no_wave = true;
+    Ok(())
+}
+
+fn decode(input: &OsStr, output: &OsStr, mut opt: Options) -> Result<()> {
     if input == "-" {
-        decode_to(Decoder::new(io::stdin().lock())?, output, opt)
+        if opt.track.is_some() && opt.cue.is_none() {
+            return Err(InvalidInput(
+                "track selection from stdin requires --cue FILE",
+            ));
+        }
+        let decoder = Decoder::new(io::stdin().lock())?;
+        select_track(&mut opt, decoder.info(), None)?;
+        decode_to(decoder, output, opt)
     } else {
         let mut decoder = Decoder::new(File::open(input)?)?;
+        let tags = if opt.track.is_some() && opt.cue.is_none() {
+            decoder.read_tags()?
+        } else {
+            None
+        };
+        select_track(&mut opt, decoder.info(), tags)?;
         decoder.seek(opt.start)?;
         decode_to(decoder, output, opt)
     }
+}
+
+fn tags(input: &OsStr, cue: bool) -> Result<()> {
+    let tag = if input == "-" {
+        let mut decoder = Decoder::new(io::stdin().lock())?;
+        while decoder.next_frame()?.is_some() {}
+        let mut tail = Vec::new();
+        decoder
+            .into_inner()
+            .take(ApeTag::MAX_SIZE as u64 + 160)
+            .read_to_end(&mut tail)?;
+        ApeTag::read(&mut io::Cursor::new(tail))?
+    } else {
+        Decoder::new(File::open(input)?)?.read_tags()?
+    }
+    .ok_or(InvalidInput("no APEv2 tag found"))?;
+    let mut out = io::stdout().lock();
+    if cue {
+        out.write_all(
+            tag.text("CUESHEET")
+                .ok_or(InvalidInput("no embedded cue sheet"))?
+                .as_bytes(),
+        )?;
+    } else {
+        for item in tag.items {
+            write!(out, "{}: ", item.key)?;
+            match item.value {
+                ApeValue::Text(s) => writeln!(out, "{s:?}")?,
+                ApeValue::Binary(bytes) => writeln!(out, "<{} bytes>", bytes.len())?,
+                ApeValue::External(s) => writeln!(out, "external {s:?}")?,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_to(decoder: Decoder<impl Read>, output: &OsStr, opt: Options) -> Result<()> {
@@ -199,10 +320,11 @@ fn run() -> Result<()> {
         }
         [cmd, input] if cmd == "info" => info(input)?,
         [cmd, input] if cmd == "verify" => verify(input)?,
+        [cmd, input] if cmd == "tags" || cmd == "cue" => tags(input, cmd == "cue")?,
         [cmd, opts @ .., input, flag, output] if flag == "-o" => {
             let opt = options(cmd, opts)?;
             match cmd.to_str() {
-                Some("encode") => encode(input, output, !opt.no_wave, opt.ignore_size)?,
+                Some("encode") => encode(input, output, opt)?,
                 Some("decode") => decode(input, output, opt)?,
                 _ => return Err(InvalidInput(USAGE)),
             }

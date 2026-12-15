@@ -163,7 +163,17 @@ impl Header {
         Ok(Some(wave))
     }
 
-    pub fn encode(&self, input: &mut impl Read, mut encoder: Encoder<impl Write>) -> Result<()> {
+    pub fn encode(
+        &self,
+        input: &mut impl Read,
+        mut encoder: Encoder<impl Write>,
+        tags: Option<&tak::ApeTag>,
+    ) -> Result<()> {
+        if let Some(sheet) = tags.and_then(|tag| tag.text("CUESHEET")) {
+            let mut info = encoder.info();
+            info.total_samples = self.samples;
+            tak::cue_tracks(sheet, info)?;
+        }
         let width = self.format.bits as usize / 8;
         let stride = align(self.format);
         let mut left = self.samples.map(|n| n * stride);
@@ -197,7 +207,11 @@ impl Header {
             }));
             encoder.write_samples(&samples)?;
         }
-        encoder.finish()?;
+        let mut output = encoder.finish()?;
+        if let Some(tags) = tags {
+            tags.write(&mut output)?;
+            output.flush()?;
+        }
         Ok(())
     }
 }

@@ -60,6 +60,11 @@ impl<W: Write + Seek> Encoder<W> {
 }
 
 impl<W: Write> Encoder<W> {
+    /// Stream information. Seekable encoders finalize the length in [finish](Self::finish).
+    pub fn info(&self) -> StreamInfo {
+        self.info
+    }
+
     /// Start a non-seekable stream with an exact sample count per channel.
     pub fn streaming(
         output: W,

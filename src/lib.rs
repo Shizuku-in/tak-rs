@@ -4,8 +4,10 @@
 //! and [decode] for complete buffers. Positions and lengths are per channel.
 #![forbid(unsafe_code)]
 
+mod ape;
 mod bits;
 mod container;
+mod cue;
 mod decoder;
 mod encoder;
 mod error;
@@ -16,7 +18,9 @@ mod predict;
 mod residual;
 mod seek;
 
+pub use ape::{ApeItem, ApeTag, ApeValue};
 pub use container::{Metadata, PcmLayout, StreamInfo, WaveMetadata};
+pub use cue::{CueTrack, cue_tracks};
 pub use decoder::Decoder;
 pub use encoder::{Encoder, EncoderConfig};
 pub use error::{Error, Result};
