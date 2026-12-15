@@ -149,6 +149,40 @@ pub struct Metadata {
     pub md5: Option<[u8; 16]>,
     pub wave: Option<WaveMetadata>,
     pub(crate) last: Option<(u64, u32)>,
+    pub(crate) table: Option<SeekTable>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SeekTable {
+    pub stride: u64,
+    pub offsets: Vec<u64>,
+}
+
+impl SeekTable {
+    fn read(data: &[u8]) -> Result<Self> {
+        let Some((header, entries)) = data.split_first_chunk::<4>() else {
+            return Err(InvalidData("short seek table"));
+        };
+        let header = u32::from_le_bytes(*header);
+        let count = (header & INDEX_MASK) as usize;
+        if entries.len() != count * 5 {
+            return Err(InvalidData("invalid seek table length"));
+        }
+        // Frame zero is implicit. Each entry is a 40-bit offset from it.
+        let mut offsets = Vec::with_capacity(count + 1);
+        offsets.push(0);
+        for &[a, b, c, d, e] in entries.as_chunks::<5>().0 {
+            let offset = u64::from_le_bytes([a, b, c, d, e, 0, 0, 0]);
+            if offset <= *offsets.last().unwrap() {
+                return Err(InvalidData("unordered seek table"));
+            }
+            offsets.push(offset);
+        }
+        Ok(Self {
+            stride: u64::from(header >> 21) + 1,
+            offsets,
+        })
+    }
 }
 
 pub(crate) fn metadata(input: &mut BufReader<impl Read>) -> Result<(StreamInfo, Metadata)> {
@@ -187,7 +221,7 @@ pub(crate) fn metadata(input: &mut BufReader<impl Read>) -> Result<(StreamInfo, 
                     return Err(CrcMismatch);
                 }
                 match (id, data) {
-                    (2, _) => {}
+                    (2, _) => meta.table = Some(SeekTable::read(data)?),
                     (3, _) => meta.wave = Some(WaveMetadata::read(data)?),
                     (4, &[patch, minor, major, ..]) => {
                         meta.encoder_version = Some([major, minor, patch])

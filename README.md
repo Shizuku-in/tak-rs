@@ -10,9 +10,10 @@ target/release/tak encode input.wav -o output.tak
 target/release/tak info output.tak
 target/release/tak verify output.tak
 target/release/tak decode output.tak -o restored.wav
+target/release/tak decode --start 44100 --samples 22050 output.tak -o clip.wav
 ```
 
-The CLI streams audio and checks frame CRCs and any stored audio MD5. It preserves up to 1 MiB of WAV metadata from files. Use `--no-wave` to discard it.
+Full decodes check frame CRCs and any stored audio MD5. They restore up to 1 MiB of WAV metadata from files. Use `--no-wave` to discard it. Clips count samples per channel from zero and use a new WAV header.
 
 Use `-` for stdin or stdout. Encoding to stdout requires a known length and omits the MD5. Use `encode --ignore-size - -o output.tak` for piped WAV with a placeholder length.
 

@@ -12,6 +12,41 @@ fn tak() -> Command {
 }
 
 #[test]
+fn clip_crosses_frame_boundary_and_rewrites_wav_sizes() {
+    let output = tak()
+        .args([
+            "decode",
+            "--start",
+            "510",
+            "--samples",
+            "5",
+            "tests/data/stereo.tak",
+            "-o",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let wave = output.stdout;
+    assert_eq!(wave.len(), 64);
+    assert_eq!(&wave[4..8], &56u32.to_le_bytes());
+    assert_eq!(&wave[40..44], &20u32.to_le_bytes());
+    let samples: Vec<_> = wave[44..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&x| i16::from_le_bytes(x))
+        .collect();
+    let full = tak::decode(include_bytes!("data/stereo.tak")).unwrap();
+    assert!(
+        samples
+            .iter()
+            .map(|&x| i32::from(x))
+            .eq(full.samples[1020..1030].iter().copied())
+    );
+}
+
+#[test]
 fn wav_metadata_pipes_and_failed_outputs() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("wav-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();

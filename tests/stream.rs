@@ -88,3 +88,48 @@ fn checks_audio_digest_even_when_all_block_crcs_are_valid() {
     bytes[offset..offset + 19].copy_from_slice(&other[offset..offset + 19]);
     assert!(matches!(tak::decode(&bytes), Err(Error::Md5Mismatch)));
 }
+
+#[test]
+fn exact_seeks_in_variable_size_frames_without_a_locator() {
+    let mut samples = vec![0; 4096 * 2 * 5];
+    let mut seed = 3u32;
+    samples.extend((0..4096 * 2 * 7 + 30).map(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32) >> 16
+    }));
+    let len = samples.len() as u64 / 2;
+    let mut encoder = Encoder::streaming(Vec::new(), PCM, len).unwrap();
+    encoder.write_samples(&samples).unwrap();
+    let mut data = encoder.finish().unwrap();
+    data.extend_from_slice(b"trailer");
+    let mut decoder = Decoder::new(Cursor::new(data)).unwrap();
+    for start in [len - 1, 4095, 4096, 24576, 0, len, 12345] {
+        decoder.seek(start).unwrap();
+        assert_eq!(decoder.position(), start);
+        assert!(decoder.seek(len + 1).is_err());
+        let frame = decoder.next_frame().unwrap().unwrap_or_default();
+        let end = (start + 4096 - start % 4096).min(len);
+        assert_eq!(frame, &samples[2 * start as usize..2 * end as usize]);
+        assert_eq!(decoder.position(), end);
+    }
+}
+
+#[test]
+fn seeking_skips_damaged_audio_but_rewind_checks_it() {
+    let mut bytes = include_bytes!("data/stereo.tak").to_vec();
+    let second = bytes
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| *w == [0xff, 0xa0])
+        .nth(1)
+        .unwrap()
+        .0;
+    bytes[second - 1] ^= 1;
+    let mut decoder = Decoder::new(Cursor::new(bytes)).unwrap();
+    decoder.seek(513).unwrap();
+    let frame = decoder.next_frame().unwrap().unwrap();
+    assert_eq!(frame.len(), 511 * 2);
+    assert_eq!(frame[0], -255 * 97);
+    decoder.seek(0).unwrap();
+    assert!(matches!(decoder.next_frame(), Err(Error::CrcMismatch)));
+}

@@ -6,7 +6,7 @@ mod wave;
 
 use std::{
     env,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, Write},
     process::ExitCode,
@@ -14,12 +14,41 @@ use std::{
 use tak::{Decoder, Encoder, EncoderConfig, Error::InvalidInput, Result};
 
 const USAGE: &str = "Usage: tak encode [--no-wave] [--ignore-size] INPUT.wav -o OUTPUT.tak
-       tak decode [--no-wave] INPUT.tak -o OUTPUT.wav
+       tak decode [--no-wave] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
        tak info INPUT.tak
        tak verify INPUT.tak
 
 Use - for stdin or stdout. --no-wave discards the original WAV metadata.
---ignore-size reads PCM until EOF and requires a seekable output file.";
+--ignore-size reads PCM until EOF and requires a seekable output file.
+--start and --samples count samples per channel, starting at zero.";
+
+#[derive(Default)]
+struct Options {
+    no_wave: bool,
+    ignore_size: bool,
+    start: u64,
+    samples: Option<u64>,
+}
+
+fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
+    let mut out = Options::default();
+    let mut args = args.iter();
+    while let Some(opt) = args.next() {
+        let mut number = || {
+            args.next()
+                .and_then(|v| v.to_str()?.parse().ok())
+                .ok_or(InvalidInput("expected a sample count"))
+        };
+        match opt.to_str() {
+            Some("--no-wave") => out.no_wave = true,
+            Some("--ignore-size") if cmd == "encode" => out.ignore_size = true,
+            Some("--start") if cmd == "decode" => out.start = number()?,
+            Some("--samples") if cmd == "decode" => out.samples = Some(number()?),
+            _ => return Err(InvalidInput(USAGE)),
+        }
+    }
+    Ok(out)
+}
 
 fn open_input(path: &OsStr) -> Result<Box<dyn Read>> {
     Ok(if path == "-" {
@@ -75,19 +104,28 @@ fn encode(input: &OsStr, output: &OsStr, preserve: bool, ignore_size: bool) -> R
     }
 }
 
-fn decode(input: &OsStr, output: &OsStr, restore: bool) -> Result<()> {
-    let decoder = Decoder::new(open_input(input)?)?;
+fn decode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
+    if input == "-" {
+        decode_to(Decoder::new(io::stdin().lock())?, output, opt)
+    } else {
+        let mut decoder = Decoder::new(File::open(input)?)?;
+        decoder.seek(opt.start)?;
+        decode_to(decoder, output, opt)
+    }
+}
+
+fn decode_to(decoder: Decoder<impl Read>, output: &OsStr, opt: Options) -> Result<()> {
     if output == "-" {
         wave::decode(
             decoder,
             &mut BufWriter::new(io::stdout().lock()),
-            restore,
+            opt,
             false,
         )?;
         Ok(())
     } else {
         create_output(output, |file| {
-            let patch = wave::decode(decoder, &mut BufWriter::new(&mut *file), restore, true)?;
+            let patch = wave::decode(decoder, &mut BufWriter::new(&mut *file), opt, true)?;
             if let Some(header) = patch {
                 file.rewind()?;
                 file.write_all(&header)?;
@@ -154,19 +192,11 @@ fn run() -> Result<()> {
         }
         [cmd, input] if cmd == "info" => info(input)?,
         [cmd, input] if cmd == "verify" => verify(input)?,
-        [cmd, options @ .., input, flag, output] if flag == "-o" => {
-            let mut preserve = true;
-            let mut ignore_size = false;
-            for opt in options {
-                match opt.to_str() {
-                    Some("--no-wave") => preserve = false,
-                    Some("--ignore-size") if cmd == "encode" => ignore_size = true,
-                    _ => return Err(InvalidInput(USAGE)),
-                }
-            }
+        [cmd, opts @ .., input, flag, output] if flag == "-o" => {
+            let opt = options(cmd, opts)?;
             match cmd.to_str() {
-                Some("encode") => encode(input, output, preserve, ignore_size)?,
-                Some("decode") => decode(input, output, preserve)?,
+                Some("encode") => encode(input, output, !opt.no_wave, opt.ignore_size)?,
+                Some("decode") => decode(input, output, opt)?,
                 _ => return Err(InvalidInput(USAGE)),
             }
         }

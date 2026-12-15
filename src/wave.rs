@@ -225,14 +225,29 @@ fn wave_header(format: Format, count: Option<u64>, force_rf64: bool) -> Vec<u8> 
 pub fn decode(
     mut decoder: Decoder<impl Read>,
     out: &mut impl Write,
-    restore: bool,
+    opt: crate::Options,
     file: bool,
 ) -> Result<Option<Vec<u8>>> {
     let info = decoder.info();
     let format = info.format;
     let width = format.bits as usize / 8;
+    let available = info
+        .total_samples
+        .map(|n| {
+            n.checked_sub(opt.start)
+                .ok_or(InvalidInput("sample position past end"))
+        })
+        .transpose()?;
+    if opt
+        .samples
+        .is_some_and(|n| n == 0 || n > available.unwrap_or((1 << 35) - 1))
+    {
+        return Err(InvalidInput("invalid sample range"));
+    }
+    let length = opt.samples.or(available);
+    let restore = !opt.no_wave && opt.start == 0 && opt.samples.is_none();
     let wave = decoder.metadata().wave.as_ref().filter(|_| restore);
-    let patch = file && info.total_samples.is_none() && wave.is_none();
+    let patch = file && length.is_none() && wave.is_none();
     if let Some(meta) = wave {
         let header = Header::read(&mut meta.head.as_slice(), false)?;
         if header.format != format
@@ -246,12 +261,22 @@ pub fn decode(
         }
         out.write_all(&meta.head)?;
     } else {
-        out.write_all(&wave_header(format, info.total_samples, patch))?;
+        out.write_all(&wave_header(format, length, patch))?;
     }
     let mut bytes = Vec::with_capacity(info.frame_samples() * format.channels * width);
-    while let Some(frame) = decoder.next_frame()? {
+    let mut skip = opt.start - decoder.position();
+    let mut count = 0u64;
+    while skip != 0 || length != Some(count) {
+        let Some(frame) = decoder.next_frame()? else {
+            break;
+        };
+        let frames = (frame.len() / format.channels) as u64;
+        let drop = skip.min(frames);
+        skip -= drop;
+        let take = (frames - drop).min(length.unwrap_or(u64::MAX) - count);
+        let range = drop as usize * format.channels..(drop + take) as usize * format.channels;
         bytes.clear();
-        for &x in frame {
+        for &x in &frame[range] {
             if width == 1 {
                 bytes.push((x + 128) as u8);
             } else {
@@ -259,8 +284,11 @@ pub fn decode(
             }
         }
         out.write_all(&bytes)?;
+        count += take;
     }
-    let count = decoder.position();
+    if skip > 0 || length.is_some_and(|n| count != n) {
+        return Err(InvalidInput("sample range past end"));
+    }
     if let Some(meta) = decoder.metadata().wave.as_ref().filter(|_| restore) {
         out.write_all(&meta.tail)?;
     } else if count * align(format) % 2 == 1 {

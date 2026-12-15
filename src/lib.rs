@@ -14,6 +14,7 @@ mod legacy;
 mod md5;
 mod predict;
 mod residual;
+mod seek;
 
 pub use container::{Metadata, StreamInfo, WaveMetadata};
 pub use decoder::Decoder;
