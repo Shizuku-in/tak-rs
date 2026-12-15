@@ -33,7 +33,7 @@ enum State {
     Failed,
 }
 
-/// A frame-at-a-time decoder with a reusable, interleaved PCM buffer.
+/// A streaming decoder with a reusable, interleaved PCM buffer.
 pub struct Decoder<R> {
     input: BufReader<R>,
     info: StreamInfo,
@@ -41,7 +41,9 @@ pub struct Decoder<R> {
     samples: Vec<i32>,
     scratch: frame::Scratch,
     index: crate::seek::Index,
+    // The input is at the next frame. A buffered suffix is still unread by the caller.
     position: u64,
+    unread: usize,
     offset: u64,
     state: State,
     md5: Option<Md5>,
@@ -61,6 +63,7 @@ impl<R: Read> Decoder<R> {
             scratch: frame::Scratch::default(),
             index: crate::seek::Index::default(),
             position: 0,
+            unread: 0,
             offset: 0,
             state: State::Ready,
         })
@@ -78,16 +81,44 @@ impl<R: Read> Decoder<R> {
 
     /// Current sample position per channel.
     pub fn position(&self) -> u64 {
-        self.position
+        self.position - self.unread as u64
+    }
+
+    /// Fill a buffer of interleaved PCM, spanning frame boundaries as needed.
+    /// The buffer must hold a whole number of channel groups. Returns the number
+    /// of `i32` values copied, which can be shorter at EOF. If a frame fails,
+    /// [position](Self::position) counts only the successfully copied audio.
+    pub fn read_samples(&mut self, out: &mut [i32]) -> Result<usize> {
+        let channels = self.info.format.channels;
+        if !out.len().is_multiple_of(channels) {
+            return Err(InvalidInput("incomplete PCM channel group"));
+        }
+        let mut written = 0;
+        while written < out.len() {
+            let Some(start) = self.read_frame(true)? else {
+                break;
+            };
+            let pcm = &self.samples[start..];
+            let n = pcm.len().min(out.len() - written);
+            out[written..written + n].copy_from_slice(&pcm[..n]);
+            written += n;
+            self.unread = (pcm.len() - n) / channels;
+        }
+        Ok(written)
     }
 
     /// Return one checked frame of interleaved, signed PCM. An error or the
     /// final frame ends iteration. Trailing tags are left in the reader.
+    /// After a partial [read_samples](Self::read_samples), returns the unread suffix.
     pub fn next_frame(&mut self) -> Result<Option<&[i32]>> {
         Ok(self.read_frame(true)?.map(|i| &self.samples[i..]))
     }
 
     fn read_frame(&mut self, check_locator: bool) -> Result<Option<usize>> {
+        if self.unread != 0 {
+            let values = std::mem::take(&mut self.unread) * self.info.format.channels;
+            return Ok(Some(self.samples.len() - values));
+        }
         if !matches!(self.state, State::Ready) {
             return Ok(None);
         }
@@ -140,7 +171,8 @@ impl<R: Read> Decoder<R> {
         Ok(Some(skip * self.info.format.channels))
     }
 
-    /// Recover the input, including any bytes buffered beyond the last frame.
+    /// Recover the input, including any bytes buffered beyond the last decoded
+    /// frame. Any unread PCM within that frame is discarded.
     pub fn into_inner(self) -> BufReader<R> {
         self.input
     }
@@ -228,7 +260,8 @@ impl<R: Read + Seek> Decoder<R> {
         if sample > self.info.total_samples.unwrap_or(MAX_SAMPLES) {
             return Err(InvalidInput("sample position past end"));
         }
-        if sample == self.position {
+        if (self.position()..=self.position).contains(&sample) {
+            self.unread = (self.position - sample) as usize;
             return Ok(());
         }
         let previous = self.input.stream_position()?;
@@ -269,6 +302,7 @@ impl<R: Read + Seek> Decoder<R> {
         };
         self.offset = offset - start;
         self.position = sample;
+        self.unread = 0;
         self.md5 = self
             .metadata
             .md5

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Lossless TAK audio. Use [Encoder] and [Decoder] to stream PCM, or [encode]
-//! and [decode] for complete buffers. Positions and lengths are per channel.
+//! and [decode] for complete buffers. Positions are per channel. PCM buffers
+//! contain interleaved values for all channels.
 //!
 //! ```
 //! use std::io::Cursor;
@@ -13,7 +14,9 @@
 //! let bytes = encoder.finish()?.into_inner();
 //!
 //! let mut decoder = Decoder::new(Cursor::new(bytes))?;
-//! decoder.seek(1)?;
+//! let mut pair = [0; 2];
+//! assert_eq!(decoder.read_samples(&mut pair)?, 2);
+//! assert_eq!(pair, [10, -10]);
 //! assert_eq!(decoder.next_frame()?.unwrap(), [20, -20]);
 //! assert!(decoder.next_frame()?.is_none());
 //! # Ok::<(), tak::Error>(())

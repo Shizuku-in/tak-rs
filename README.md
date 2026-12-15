@@ -25,7 +25,7 @@ Use `encode --cue album.cue` to embed a single-file UTF-8 cue sheet. `tak tags a
 
 Use `-` for stdin or stdout. Encoding to stdout requires a known length and omits the MD5 and legacy seek table. Use `encode --ignore-size - -o output.tak` for piped WAV with a placeholder length.
 
-Use `Decoder` and `Encoder` for streaming or `decode` and `encode` for complete buffers. Run `cargo doc --open` for the Rust API.
+Use `Decoder` and `Encoder` for streaming or `decode` and `encode` for complete buffers. `Decoder::read_samples` fills an interleaved PCM buffer and `next_frame` borrows a frame. Run `cargo doc --open` for the Rust API.
 
 ## Tests
 

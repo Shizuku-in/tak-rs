@@ -47,6 +47,40 @@ fn fragmented_stream_preserves_frame_boundaries_and_trailing_data() {
 }
 
 #[test]
+fn buffered_reads_mix_with_frame_reads_and_seeking() {
+    let bytes = include_bytes!("data/stereo.tak");
+    let pcm = tak::decode(bytes).unwrap().samples;
+    let mut decoder = Decoder::new(Cursor::new(bytes)).unwrap();
+    let mut buffer = [0; 1030];
+    assert!(decoder.read_samples(&mut buffer[..3]).is_err());
+    assert_eq!(decoder.position(), 0);
+    assert_eq!(decoder.read_samples(&mut buffer).unwrap(), 1030);
+    assert_eq!(buffer, pcm[..1030]);
+    assert_eq!(decoder.position(), 515);
+    decoder.seek(520).unwrap();
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &pcm[1040..2048]);
+
+    assert_eq!(decoder.read_samples(&mut buffer[..6]).unwrap(), 6);
+    assert_eq!(decoder.position(), 1027);
+    assert!(decoder.seek(1038).is_err());
+    let Some(Frame::Samples(tail)) = decoder.next_frame_or_gap().unwrap() else {
+        panic!("expected the final buffered samples");
+    };
+    assert_eq!(tail, &pcm[2054..]);
+    assert_eq!(decoder.read_samples(&mut buffer).unwrap(), 0);
+    decoder.seek(512).unwrap();
+    decoder.read_samples(&mut buffer[..4]).unwrap();
+    decoder.seek(1021).unwrap();
+    assert_eq!(decoder.read_samples(&mut buffer).unwrap(), 32);
+    assert_eq!(&buffer[..32], &pcm[2042..]);
+    assert_eq!(decoder.position(), 1037);
+
+    let mut truncated = Decoder::new(&bytes[..bytes.len() - 1]).unwrap();
+    assert!(truncated.read_samples(&mut [0; 2074]).is_err());
+    assert_eq!(truncated.position(), 1024);
+}
+
+#[test]
 fn parallel_frames_preserve_bytes_with_uneven_chunks_and_a_short_tail() {
     let mut seed = 19u32;
     let samples: Vec<_> = (0..4096 * 2 * 7 + 6)
