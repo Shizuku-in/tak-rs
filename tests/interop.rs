@@ -115,10 +115,14 @@ fn interop() {
             check("rust.wav");
             fs::remove_file(dir.join("ref.tak")).unwrap();
         }
-        run(rust(), &["encode", "input.wav", "-o", "rust.tak"]);
-        run(reference(), &["-d", "rust.tak", "ref.wav"]);
-        check("ref.wav");
-        fs::remove_file(dir.join("rust.tak")).unwrap();
+        for level in [None, Some("--fast"), Some("--high")] {
+            let mut encoder = rust();
+            encoder.arg("encode").args(level);
+            run(encoder, &["input.wav", "-o", "rust.tak"]);
+            run(reference(), &["-d", "rust.tak", "ref.wav"]);
+            check("ref.wav");
+            fs::remove_file(dir.join("rust.tak")).unwrap();
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }

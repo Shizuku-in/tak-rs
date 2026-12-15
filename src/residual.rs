@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::Error::InvalidData;
+use crate::{Compression, Error::InvalidData};
 use crate::{
     Result,
     bits::{Reader, Writer},
@@ -14,6 +14,14 @@ struct Book {
     width: u32,
     short: u32,
     group: u32,
+}
+
+fn escape_width(n: u32) -> u32 {
+    if n == 0 {
+        0
+    } else {
+        (32 - (n - 1).leading_zeros()).max(1)
+    }
 }
 
 impl Book {
@@ -56,11 +64,7 @@ impl Book {
         } else {
             out.put(0, 9);
             let n = q - 9;
-            let width = if n == 0 {
-                0
-            } else {
-                (32 - (n - 1).leading_zeros()).max(1)
-            };
+            let width = escape_width(n);
             out.put(width.min(7), 3);
             if width >= 7 {
                 out.put(width - 7, 5);
@@ -69,6 +73,25 @@ impl Book {
                 out.put(n - 1, width);
             }
         }
+    }
+
+    fn cost(self, values: &[i32]) -> u32 {
+        let mut bits = values.len() as u32 * self.width;
+        let tail = (2 << self.width) - self.group - self.short;
+        for &v in values {
+            let x = zigzag(v);
+            bits += u32::from(x >= self.short);
+            if x >= tail {
+                let q = (x - tail) / self.group;
+                bits += if q < 9 {
+                    q + 1
+                } else {
+                    let width = escape_width(q - 9);
+                    12 + width + 5 * u32::from(width >= 7)
+                };
+            }
+        }
+        bits
     }
 
     fn decode(self, input: &mut Reader<impl Read>) -> Result<i32> {
@@ -122,16 +145,22 @@ fn block_len(rate: u32) -> usize {
     ((rate as usize).div_ceil(2048) * 4) << shift
 }
 
-fn choose(values: &[i32]) -> u32 {
+fn choose(values: &[i32], level: Compression) -> u32 {
     let sum: u64 = values.iter().map(|&v| u64::from(zigzag(v))).sum();
     if sum == 0 {
         return 0;
     }
     let mean = (sum / values.len() as u64).max(1) as u32;
     let k = mean.ilog2();
-    (2 * k + u32::from(mean > (1 << k) + (1 << k) / 3))
+    let estimate = (2 * k + u32::from(mean > (1 << k) + (1 << k) / 3))
         .saturating_sub(1)
-        .clamp(1, 50)
+        .clamp(1, 50);
+    if level == Compression::Fast {
+        return estimate;
+    }
+    (estimate.saturating_sub(2).max(1)..=(estimate + 2).min(50))
+        .min_by_key(|&mode| Book::new(mode).unwrap().cost(values))
+        .unwrap()
 }
 
 fn write_change(out: &mut Writer, prev: u32, mode: u32) {
@@ -148,7 +177,7 @@ fn write_change(out: &mut Writer, prev: u32, mode: u32) {
     }
 }
 
-pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
+pub fn encode(out: &mut Writer, values: &[i32], rate: u32, level: Compression) {
     let block = block_len(rate);
     let count = ((values.len() + block / 2) / block).max(1);
     let mut modes = [0; 128];
@@ -160,7 +189,7 @@ pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
         }
     };
     for (i, mode) in modes[..count].iter_mut().enumerate() {
-        *mode = choose(&values[range(i)]);
+        *mode = choose(&values[range(i)], level);
     }
     let split = modes[..count].iter().any(|&m| m != modes[0]);
     out.put(u32::from(split), 1);

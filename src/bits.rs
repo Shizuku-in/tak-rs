@@ -58,6 +58,13 @@ impl Writer {
         }
     }
 
+    pub fn append(&mut self, other: &Self) {
+        for &word in other.bytes.as_chunks::<4>().0 {
+            self.put(u32::from_le_bytes(word), 32);
+        }
+        self.put(other.pending as u32, other.used);
+    }
+
     pub fn finish(mut self, out: &mut Vec<u8>) {
         self.bytes
             .extend_from_slice(&self.pending.to_le_bytes()[..self.used.div_ceil(8) as usize]);

@@ -2,7 +2,7 @@
 
 use crate::Error::InvalidData;
 use crate::{
-    MAX_CHANNELS, Result, StreamInfo,
+    Compression, MAX_CHANNELS, Result, StreamInfo,
     bits::{Reader, Writer},
     predict,
 };
@@ -24,6 +24,11 @@ fn decorrelate(left: &mut [i32], right: &mut [i32]) -> u32 {
         costs[3] += magnitude(l + (side >> 1)) + magnitude(side);
     }
     let mode = (0..4).min_by_key(|&i| costs[i]).unwrap();
+    transform(left, right, mode);
+    mode as u32
+}
+
+fn transform(left: &mut [i32], right: &mut [i32], mode: usize) {
     for (l, r) in left[1..].iter_mut().zip(&mut right[1..]) {
         let side = *r - *l;
         match mode {
@@ -36,7 +41,6 @@ fn decorrelate(left: &mut [i32], right: &mut [i32]) -> u32 {
             _ => {}
         }
     }
-    mode as u32
 }
 
 // Visit targets in reverse so each candidate source is still unmodified.
@@ -79,74 +83,173 @@ fn multichannel(out: &mut Writer, planes: &mut [Vec<i32>]) {
     }
 }
 
-pub fn encode(info: StreamInfo, chunk: &[i32]) -> Writer {
+fn difference(values: &mut [i32], order: usize) {
+    if order != 0 {
+        // Preserve the starting value of each lower-order difference.
+        for i in (order..values.len()).rev() {
+            values[i] -= values[i - 1];
+        }
+    }
+}
+
+pub fn best_order(values: &mut [i32], selected: &mut [i32], limit: usize) -> usize {
+    let mut best = 0;
+    let mut score = u32::MAX;
+    for order in 0..=limit {
+        difference(values, order);
+        let cost = values[1..].iter().map(|&x| magnitude(x)).sum();
+        if cost < score {
+            best = order;
+            score = cost;
+            selected.copy_from_slice(values);
+        }
+    }
+    best
+}
+
+#[derive(Clone, Default)]
+struct Coded {
+    order: usize,
+    data: Writer,
+}
+
+impl Coded {
+    fn keep(&mut self, order: usize, data: &Writer) {
+        if self.data.bit_len() == 0 || self.data.bit_len() > data.bit_len() {
+            self.order = order;
+            self.data.clone_from(data);
+        }
+    }
+}
+
+// A single side code can be combined with the left, right or mid channel.
+// Independent channels may use different orders, joint trials share one.
+fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> u32 {
+    let mut joint = None;
+    let mut score = usize::MAX;
+    for order in 0..=3 {
+        let mut trial = [Writer::default(), Writer::default()];
+        for (i, plane) in planes.iter_mut().enumerate() {
+            difference(plane, order);
+            trial[i] = predict::encode(&plane[1..], rate, Compression::High);
+            coded[i].keep(order, &trial[i]);
+        }
+        if planes.len() != 2 {
+            continue;
+        }
+        let mut side = Vec::with_capacity(planes[0].len() - 1);
+        let mut mid = Vec::with_capacity(side.capacity());
+        for (&l, &r) in planes[0][1..].iter().zip(&planes[1][1..]) {
+            side.push(r - l);
+            mid.push(l + ((r - l) >> 1));
+        }
+        let side = predict::encode(&side, rate, Compression::High);
+        let mid = predict::encode(&mid, rate, Compression::High);
+        let [left, right] = trial;
+        let (mode, main) = [(1, left), (2, right), (3, mid)]
+            .into_iter()
+            .min_by_key(|(_, data)| data.bit_len())
+            .unwrap();
+        let cost = main.bit_len() + side.bit_len();
+        if cost < score {
+            let pair = if mode == 2 {
+                [side, main]
+            } else {
+                [main, side]
+            };
+            joint = Some((mode, pair.map(|data| Coded { order, data })));
+            score = cost;
+        }
+    }
+    if score < coded.iter().map(|c| c.data.bit_len()).sum() {
+        let (mode, pair) = joint.unwrap();
+        for (dest, channel) in coded.iter_mut().zip(pair) {
+            *dest = channel;
+        }
+        return mode;
+    }
+    0
+}
+
+pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
     let mut out = Writer::default();
-    let len = chunk.len() / info.format.channels;
+    let format = info.format;
+    let channels = format.channels;
+    let len = chunk.len() / channels;
     let mut planes = [const { Vec::new() }; MAX_CHANNELS];
-    let mut params = [(0, 0); MAX_CHANNELS];
-    for c in 0..info.format.channels {
-        let mut values: Vec<_> = chunk[c..]
-            .iter()
-            .step_by(info.format.channels)
-            .copied()
-            .collect();
+    let mut shifts = [0; MAX_CHANNELS];
+    let mut coded: [Coded; MAX_CHANNELS] = std::array::from_fn(|_| Coded::default());
+    for c in 0..channels {
+        let values = chunk[c..].iter().step_by(channels).copied();
         if len < 16 {
             for v in values {
-                out.put(v as u32, info.format.bits);
+                out.put(v as u32, format.bits);
             }
             continue;
         }
-        let mask = values.iter().fold(0, |acc, v| acc | v);
+        planes[c].extend(values);
+        let mask = planes[c].iter().fold(0, |acc, v| acc | v);
         let shift = if mask == 0 {
             0
         } else {
             mask.trailing_zeros().min(16)
         };
-        for v in &mut values {
+        for v in &mut planes[c] {
             *v >>= shift;
         }
-        // Preserve the lower-order starting values for each integration step.
-        let mut score = u32::MAX;
-        for n in 0..=3 {
-            if n > 0 {
-                for i in (n..len).rev() {
-                    values[i] -= values[i - 1];
-                }
-            }
-            let cost = values[1..].iter().map(|&v| magnitude(v)).sum();
-            if cost < score {
-                score = cost;
-                params[c] = (shift, n);
-                planes[c].clone_from(&values);
-            }
-        }
+        shifts[c] = shift;
     }
     if len < 16 {
         return out;
     }
-    let stereo = match info.format.channels {
-        1 => 0,
-        2 => {
+    let mode = if channels <= 2 && level == Compression::High {
+        let mode = search(&mut planes[..channels], &mut coded[..channels], format.rate);
+        for i in 0..channels {
+            integrate(&mut planes[i], 3);
+            for n in 1..=coded[i].order {
+                difference(&mut planes[i], n);
+            }
+        }
+        if mode != 0 {
             let [left, right, ..] = &mut planes;
-            decorrelate(left, right)
+            transform(left, right, mode as usize);
         }
-        n => {
-            multichannel(&mut out, &mut planes[..n]);
-            0
+        mode
+    } else {
+        let mut selected = vec![0; len];
+        for i in 0..channels {
+            coded[i].order = best_order(&mut planes[i], &mut selected, 3);
+            std::mem::swap(&mut selected, &mut planes[i]);
         }
+        let mode = match channels {
+            1 => 0,
+            2 => {
+                let [left, right, ..] = &mut planes;
+                decorrelate(left, right)
+            }
+            n => {
+                multichannel(&mut out, &mut planes[..n]);
+                0
+            }
+        };
+        for c in 0..channels {
+            coded[c].data = predict::encode(&planes[c][1..], format.rate, level);
+        }
+        mode
     };
-    for (values, (shift, order)) in planes[..info.format.channels].iter().zip(params) {
+    for c in 0..channels {
+        predict::split(&planes[c][1..], format.rate, level, &mut coded[c].data);
+        let shift = shifts[c];
         out.put(u32::from(shift != 0), 1);
         if shift != 0 {
             out.put(shift - 1, 4);
         }
-        out.put(values[0] as u32, info.format.bits - shift);
-        out.put(order as u32, 2);
-        out.put(0, 3);
-        predict::encode(&mut out, &values[1..], info.format.rate);
+        out.put(planes[c][0] as u32, format.bits - shift);
+        out.put(coded[c].order as u32, 2);
+        out.append(&coded[c].data);
     }
-    if info.format.channels == 2 {
-        out.put(stereo << 1, 4);
+    if channels == 2 {
+        out.put(mode << 1, 4);
     }
     out
 }

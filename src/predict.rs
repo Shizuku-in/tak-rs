@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::Error::InvalidData;
-use crate::frame::integrate;
+use crate::{
+    Compression,
+    frame::{best_order, integrate},
+};
 use crate::{
     Result,
     bits::{Reader, Writer},
@@ -66,41 +69,41 @@ fn predict(history: &[i32], taps: &[i32], shift: u32, frac: u32) -> i32 {
     (sum >> frac).clamp(-8192, 8191) << shift
 }
 
-const MAX_ORDER: usize = 32;
+const MAX_ORDER: usize = 128;
 const ORDERS: [usize; 15] = [
     4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256,
 ];
 
 // Taper both ends to reduce the influence of frame boundaries on the fit.
-fn autocorrelation(values: &[i32]) -> [f64; MAX_ORDER + 1] {
+fn autocorrelation(values: &[i32], limit: usize) -> [f64; MAX_ORDER + 1] {
     let mut corr = [0.0; MAX_ORDER + 1];
-    let mut padded = vec![0.0; MAX_ORDER + values.len()];
-    for (x, &v) in padded[MAX_ORDER..].iter_mut().zip(values) {
+    let mut padded = vec![0.0; limit + values.len()];
+    for (x, &v) in padded[limit..].iter_mut().zip(values) {
         *x = f64::from(v);
     }
-    let taper = values.len() / 16;
+    let taper = values.len() / 8;
     for i in 0..taper {
         let weight = i as f64 / taper as f64;
-        padded[MAX_ORDER + i] *= weight;
-        padded[MAX_ORDER + values.len() - 1 - i] *= weight;
+        padded[limit + i] *= weight;
+        padded[limit + values.len() - 1 - i] *= weight;
     }
-    for w in padded.windows(MAX_ORDER + 1) {
-        for j in 0..=MAX_ORDER {
-            corr[j] += w[MAX_ORDER] * w[MAX_ORDER - j];
+    for w in padded.windows(limit + 1) {
+        for (acc, &x) in corr.iter_mut().zip(w.iter().rev()) {
+            *acc += w[limit] * x;
         }
     }
     corr
 }
 
 // Levinson-Durbin gives an error estimate at every supported order in one pass.
-fn fit(values: &[i32]) -> ([i32; MAX_ORDER], usize) {
-    let corr = autocorrelation(values);
+fn fit(values: &[i32], limit: usize) -> ([i32; MAX_ORDER], usize) {
+    let corr = autocorrelation(values, limit);
     let mut reflection = [0; MAX_ORDER];
     let mut taps = [0.0; MAX_ORDER];
     let mut energy = corr[0];
     let mut best = 0;
     let mut score = f64::INFINITY;
-    for i in 0..MAX_ORDER {
+    for i in 0..limit {
         if energy <= 0.0 {
             break;
         }
@@ -131,46 +134,95 @@ fn fit(values: &[i32]) -> ([i32; MAX_ORDER], usize) {
     (reflection, best)
 }
 
-pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
-    let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-    let try_lpc = values.len() >= 2 * MAX_ORDER && peak != 0;
-    let prefix = try_lpc.then(|| out.clone());
-    out.put(0, 1);
-    residual::encode(out, values, rate);
-    let Some(mut candidate) = prefix else { return };
+fn write_coefficients(out: &mut Writer, reflection: &[i32]) {
+    out.put(1, 2); // Six fractional bits, full filter precision.
+    for &k in &reflection[..2] {
+        out.put(k as u32, 10);
+    }
+    for &k in &reflection[2..4] {
+        out.put((k >> 3) as u32, 7);
+    }
+    if reflection.len() == 4 {
+        return;
+    }
+    // Each group can drop up to three sign-extension bits from a common base.
+    let rest = &reflection[4..];
+    let reduce = rest.iter().all(|&k| (-256..256).contains(&k));
+    let base = 7 - u32::from(reduce);
+    out.put(u32::from(reduce), 1);
+    for group in rest.as_chunks::<4>().0 {
+        let mask = group
+            .iter()
+            .fold(0, |m, &k| m | ((k ^ (k >> 31)) >> 3) as u32);
+        let width = (33 - mask.leading_zeros()).max(base - 3);
+        out.put(base - width, 2);
+        for &k in group {
+            out.put((k >> 3) as u32, width);
+        }
+    }
+}
 
-    let shift = (32 - peak.leading_zeros()).saturating_sub(13);
-    let (reflection, index) = fit(values);
+fn warmup(out: &mut Writer, values: &[i32], rate: u32, level: Compression) {
+    let mut diffs = [0; MAX_ORDER];
+    let diffs = &mut diffs[..values.len()];
+    diffs.copy_from_slice(values);
+    let mut selected = [0; MAX_ORDER];
+    let best = best_order(diffs, &mut selected[..values.len()], 2);
+    out.put(best as u32, 2);
+    residual::encode(out, &selected[..values.len()], rate, level);
+}
+
+pub fn encode(values: &[i32], rate: u32, level: Compression) -> Writer {
+    let mut out = Writer::default();
+    out.put(0, 3);
+    out.append(&block(values, 0, rate, level));
+    out
+}
+
+fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Writer {
+    let values = &signal[start..];
+    let mut out = Writer::default();
+    out.put(0, 1);
+    residual::encode(&mut out, values, rate, level);
+    let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    if values.len() < 64 || peak == 0 {
+        return out;
+    }
+
+    let limit = match level {
+        Compression::Fast => 16,
+        Compression::Balanced => 64,
+        Compression::High => MAX_ORDER,
+    };
+    let (reflection, index) = fit(values, limit.min(values.len() / 2));
     let order = ORDERS[index];
     let mut taps = reflection;
     let taps = &mut taps[..order];
     expand(taps, 0);
     // Keep the full-precision filter usable by 16-bit SIMD decoders.
     if taps.iter().any(|&t| i16::try_from(t).is_err()) {
-        return;
+        return out;
     }
+    let mut candidate = Writer::default();
     candidate.put(1, 1);
     candidate.put(index as u32, 4);
-    candidate.put(0, 2); // Undifferenced warmup.
-    residual::encode(&mut candidate, &values[..order], rate);
+    let values = if start == 0 {
+        warmup(&mut candidate, &values[..order], rate, level);
+        values
+    } else {
+        // Noninitial subframes can reuse the preceding prediction history.
+        candidate.put(1, 1);
+        &signal[start - order..]
+    };
+    let peak = values[..order]
+        .iter()
+        .fold(peak, |m, v| m.max(v.unsigned_abs()));
+    let shift = (32 - peak.leading_zeros()).saturating_sub(13);
     candidate.put(u32::from(shift != 0), 1);
     if shift != 0 {
         candidate.put(shift - 1, 4);
     }
-    candidate.put(1, 2); // Six fractional bits, full filter precision.
-    for (i, &k) in reflection[..order].iter().enumerate() {
-        if i == 4 {
-            candidate.put(0, 1);
-        }
-        if i >= 4 && i % 4 == 0 {
-            candidate.put(0, 2);
-        }
-        if i < 2 {
-            candidate.put(k as u32, 10);
-        } else {
-            candidate.put((k >> 3) as u32, 7);
-        }
-    }
+    write_coefficients(&mut candidate, &reflection[..order]);
     // Accumulate one tap across all samples at a time for vectorization.
     let inputs: Vec<_> = values.iter().map(|&v| v >> shift).collect();
     let mut errors = vec![512i32; values.len() - order];
@@ -182,9 +234,70 @@ pub fn encode(out: &mut Writer, values: &[i32], rate: u32) {
     for (error, &sample) in errors.iter_mut().zip(&values[order..]) {
         *error = ((*error >> 10).clamp(-8192, 8191) << shift) - sample;
     }
-    residual::encode(&mut candidate, &errors, rate);
+    residual::encode(&mut candidate, &errors, rate, level);
     if candidate.bit_len() < out.bit_len() {
-        *out = candidate;
+        candidate
+    } else {
+        out
+    }
+}
+
+// Minimize the actual payload and boundary bits over a small grid of valid
+// cuts. Every nonfinal segment must supply enough history for any LPC order.
+pub fn split(values: &[i32], rate: u32, level: Compression, output: &mut Writer) {
+    const MAX_PARTS: usize = 6;
+    let parts = match level {
+        Compression::Fast => return,
+        Compression::Balanced => 2,
+        Compression::High => MAX_PARTS,
+    };
+    let step = (rate as usize).div_ceil(2048) * 8;
+    if values.len() < parts * (MAX_ORDER + step) {
+        return;
+    }
+    let mut ends = [0; MAX_PARTS + 1];
+    for (i, pos) in ends.iter_mut().enumerate().take(parts).skip(1) {
+        *pos = (values.len() * i / parts + step / 2) / step * step;
+        if *pos / step >= 64 {
+            return;
+        }
+    }
+    ends[parts] = values.len();
+    let mut costs = [usize::MAX; MAX_PARTS + 1];
+    let mut prev = [0; MAX_PARTS + 1];
+    let mut blocks: [Writer; MAX_PARTS + 1] = std::array::from_fn(|_| Writer::default());
+    costs[0] = 3;
+    costs[parts] = output.bit_len();
+    for end in 1..=parts {
+        for start in 0..end {
+            if (start == 0 && end == parts) || costs[start] >= costs[end] {
+                continue;
+            }
+            let code = block(&values[..ends[end]], ends[start], rate, level);
+            let cost = costs[start] + code.bit_len() + if start == 0 { 0 } else { 6 };
+            if cost < costs[end] {
+                costs[end] = cost;
+                prev[end] = start;
+                blocks[end] = code;
+            }
+        }
+    }
+    if costs[parts] < output.bit_len() {
+        let mut path = Vec::new();
+        let mut i = parts;
+        while i > 0 {
+            path.push(i);
+            i = prev[i];
+        }
+        let mut out = Writer::default();
+        out.put(path.len() as u32 - 1, 3);
+        for &i in path[1..].iter().rev() {
+            out.put((ends[i] / step) as u32, 6);
+        }
+        for &i in path.iter().rev() {
+            out.append(&blocks[i]);
+        }
+        *output = out;
     }
 }
 
@@ -323,17 +436,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_distinct_periods_without_losing_filter_history() {
+        let signal: Vec<_> = (0..4224)
+            .map(|i| {
+                let period = if i < 2112 { 13 } else { 23 };
+                (i * i % period - 7) * 123
+            })
+            .collect();
+        let mut code = encode(&signal, 44100, Compression::Balanced);
+        let original = code.bit_len();
+        split(&signal, 44100, Compression::Balanced, &mut code);
+        assert!(code.bit_len() < original);
+        let mut bytes = Vec::new();
+        code.finish(&mut bytes);
+        let mut input = std::io::BufReader::new(bytes.as_slice());
+        let mut reader = Reader::new(&mut input);
+        let mut decoded = vec![0; signal.len()];
+        subframes(&mut reader, &mut decoded, 44100).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded, signal);
+    }
+
+    #[test]
     fn long_period_pcm_benefits_from_high_order_lpc() {
         // A 29-sample period needs a filter longer than 24 taps.
         let period: Vec<_> = (0..29).map(|i| (i * i % 29 - 14) * 400_001).collect();
         let values = period.repeat(128);
         let mut direct = Writer::default();
         direct.put(0, 1);
-        residual::encode(&mut direct, &values, 48000);
+        residual::encode(&mut direct, &values, 48000, Compression::Balanced);
 
-        let mut encoded = Writer::default();
-        encoded.put(0, 3); // One subframe.
-        encode(&mut encoded, &values, 48000);
+        let encoded = encode(&values, 48000, Compression::Balanced);
         assert!(encoded.bit_len() < 3 + direct.bit_len());
 
         let mut bytes = Vec::new();
@@ -341,7 +474,7 @@ mod tests {
         let mut input = std::io::BufReader::new(bytes.as_slice());
         let mut header = Reader::new(&mut input);
         assert_eq!(header.get(4).unwrap(), 8); // One subframe, LPC enabled.
-        assert_eq!(ORDERS[header.get(4).unwrap() as usize], 32);
+        assert!(ORDERS[header.get(4).unwrap() as usize] >= period.len());
         let mut reader = Reader::new(&mut input);
         let mut decoded = vec![0; values.len()];
         subframes(&mut reader, &mut decoded, 48000).unwrap();

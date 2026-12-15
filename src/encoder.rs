@@ -10,10 +10,20 @@ use crate::{
 };
 use std::io::{self, Seek, SeekFrom, Write};
 
+/// Encoder effort. All settings preserve the original PCM samples.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Compression {
+    Fast,
+    #[default]
+    Balanced,
+    High,
+}
+
 /// Optional settings for [Encoder]. A [Format] alone selects the defaults.
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     pub format: Format,
+    pub compression: Compression,
     pub layout: Option<PcmLayout>,
     pub wave: Option<WaveMetadata>,
 }
@@ -22,6 +32,7 @@ impl From<Format> for EncoderConfig {
     fn from(format: Format) -> Self {
         Self {
             format,
+            compression: Compression::default(),
             layout: None,
             wave: None,
         }
@@ -39,6 +50,7 @@ struct FileHeader<W> {
 pub struct Encoder<W> {
     output: W,
     info: StreamInfo,
+    compression: Compression,
     samples: Vec<i32>,
     values: u64,
     bytes: u64,
@@ -80,10 +92,16 @@ impl<W: Write> Encoder<W> {
         total_samples: Option<u64>,
         file: Option<FileHeader<W>>,
     ) -> Result<Self> {
-        let info = StreamInfo::new(config.format, config.layout, total_samples)?;
+        let info = StreamInfo::new(
+            config.format,
+            config.layout,
+            total_samples,
+            config.compression,
+        )?;
         let mut encoder = Self {
             output,
             info,
+            compression: config.compression,
             samples: Vec::with_capacity(info.frame_samples() * info.format.channels),
             values: 0,
             bytes: 0,
@@ -154,16 +172,21 @@ impl<W: Write> Encoder<W> {
         let index = first / self.info.frame_samples() as u64;
         let mut out = Vec::new();
         let mut h = Writer::default();
+        // Include stream information at roughly two-second intervals and at EOF.
+        let interval = 2 * u64::from(self.info.format.rate) / self.info.frame_samples() as u64;
+        let repeat = last || index.is_multiple_of(interval);
         h.put(0xa0ff, 16);
-        h.put(2 + u32::from(last), 3);
+        h.put((u32::from(repeat) << 1) | u32::from(last), 3);
         h.put(index as u32, 21);
         if last {
             h.put((self.samples.len() / channels - 1) as u32, 16);
         }
-        self.info.write(&mut h);
-        h.put(0, 6);
+        if repeat {
+            self.info.write(&mut h);
+            h.put(0, 6);
+        }
         h.finish(&mut out);
-        frame::encode(self.info, &self.samples).finish(&mut out);
+        frame::encode(self.info, &self.samples, self.compression).finish(&mut out);
         if let Some(file) = &mut self.file {
             file.md5.update_pcm(&self.samples, self.info.format.bits);
         }

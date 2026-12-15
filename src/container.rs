@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::{
+    Compression,
     Error::{CrcMismatch, InvalidData, InvalidInput, Unsupported},
     Format, MAX_CHANNELS, Result,
     bits::{Reader, Writer, crc24},
@@ -71,6 +72,7 @@ impl StreamInfo {
         format: Format,
         layout: Option<PcmLayout>,
         total_samples: Option<u64>,
+        level: Compression,
     ) -> Result<Self> {
         format.validate()?;
         if let Some(layout) = layout
@@ -88,7 +90,12 @@ impl StreamInfo {
             format,
             layout,
             total_samples,
-            size: if format.rate < 44100 { 0 } else { 4 },
+            size: match level {
+                Compression::High if format.rate <= 131072 => 1,
+                Compression::High => 6,
+                _ if format.rate < 44100 => 0,
+                _ => 4,
+            },
         })
     }
 

@@ -12,12 +12,12 @@ use std::{
     process::ExitCode,
 };
 use tak::{
-    ApeItem, ApeTag, ApeValue, Decoder, Encoder, EncoderConfig, Error::InvalidInput, Result,
-    cue_tracks,
+    ApeItem, ApeTag, ApeValue, Compression, Decoder, Encoder, EncoderConfig, Error::InvalidInput,
+    Result, cue_tracks,
 };
 
 const USAGE: &str =
-    "Usage: tak encode [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
+    "Usage: tak encode [--fast|--high] [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
        tak decode [--no-wave] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
        tak decode --track N [--cue FILE] INPUT.tak -o TRACK.wav
        tak info INPUT.tak
@@ -31,6 +31,7 @@ Use - for stdin or stdout. --no-wave discards the original WAV metadata.
 
 #[derive(Default)]
 struct Options {
+    compression: Compression,
     no_wave: bool,
     ignore_size: bool,
     start: u64,
@@ -49,6 +50,15 @@ fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
                 .ok_or(InvalidInput("expected a sample count"))
         };
         match opt.to_str() {
+            Some("--fast" | "--high")
+                if cmd == "encode" && out.compression == Compression::Balanced =>
+            {
+                out.compression = if opt == "--fast" {
+                    Compression::Fast
+                } else {
+                    Compression::High
+                };
+            }
             Some("--no-wave") => out.no_wave = true,
             Some("--ignore-size") if cmd == "encode" => out.ignore_size = true,
             Some("--start") if cmd == "decode" => out.start = number()?,
@@ -131,6 +141,7 @@ fn encode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
     };
     let config = EncoderConfig {
         format: header.format,
+        compression: opt.compression,
         layout: header.layout,
         wave,
     };
