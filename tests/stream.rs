@@ -111,6 +111,28 @@ fn high_compression_recovers_an_inverted_channel_with_a_six_sample_delay() {
 }
 
 #[test]
+fn surround_uses_a_later_channel_to_predict_scaled_and_delayed_copies() {
+    let mut seed = 233u32;
+    let mut last = 0;
+    let samples: Vec<_> = (0..2048)
+        .flat_map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (seed as i32) >> 19;
+            let delayed = std::mem::replace(&mut last, v);
+            [(v + 4) >> 3, (4 - 3 * v) >> 3, (2 - delayed) >> 2, v]
+        })
+        .collect();
+    let mut config = tak::EncoderConfig::from(Format { channels: 4, ..PCM });
+    config.compression = tak::Compression::High;
+    let mut encoder = Encoder::streaming(Vec::new(), config, 2048).unwrap();
+    encoder.write_samples(&samples).unwrap();
+    let bytes = encoder.finish().unwrap();
+    // One independent 13-bit signal plus the channel map and filter errors.
+    assert!(bytes.len() < 2048 * 3);
+    assert_eq!(tak::decode(&bytes).unwrap().samples, samples);
+}
+
+#[test]
 fn encoding_rejects_incompatible_sample_rates_before_writing() {
     for rate in [7999, 192001] {
         let mut output = Vec::new();

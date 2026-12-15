@@ -8,6 +8,8 @@ use crate::{
 };
 use std::io::Read;
 
+mod surround;
+
 fn magnitude(x: i32) -> u32 {
     32 - x.unsigned_abs().leading_zeros()
 }
@@ -39,46 +41,6 @@ fn transform(left: &mut [i32], right: &mut [i32], mode: usize) {
                 *r = side;
             }
             _ => {}
-        }
-    }
-}
-
-// Visit targets in reverse so each candidate source is still unmodified.
-fn multichannel(out: &mut Writer, planes: &mut [Vec<i32>]) {
-    let mut sources = [None; MAX_CHANNELS];
-    for channel in (1..planes.len()).rev() {
-        let (earlier, target) = planes.split_at_mut(channel);
-        let target = &mut target[0][1..];
-        let mut cost: u32 = target.iter().map(|&v| magnitude(v)).sum();
-        for (i, source) in earlier.iter().enumerate() {
-            let side: u32 = target
-                .iter()
-                .zip(&source[1..])
-                .map(|(&x, &y)| magnitude(x - y))
-                .sum();
-            if side + 6 < cost {
-                sources[channel] = Some(i);
-                cost = side;
-            }
-        }
-        if let Some(i) = sources[channel] {
-            for (x, &y) in target.iter_mut().zip(&earlier[i][1..]) {
-                *x -= y;
-            }
-        }
-    }
-    if sources.iter().all(Option::is_none) {
-        out.put(0, 1);
-        return;
-    }
-    out.put(1, 1);
-    out.put(planes.len() as u32 - 1, 4);
-    for (i, source) in sources.iter().take(planes.len()).enumerate() {
-        out.put(i as u32, 4);
-        out.put(u32::from(source.is_some()), 1);
-        if let Some(index) = source {
-            out.put(0, 2); // Difference from an earlier channel.
-            out.put(*index as u32, 4);
         }
     }
 }
@@ -124,7 +86,7 @@ impl Coded {
 
 enum Pair {
     Simple(u32),
-    Filtered(stereo::Filter),
+    Filtered(usize, stereo::Filter),
 }
 
 // A single side code can be combined with the left, right or mid channel.
@@ -146,14 +108,15 @@ fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
             for source in 0..2 {
                 let x = &planes[source][1..];
                 let y = &planes[1 - source][1..];
-                for filter in stereo::filters(source, x, y) {
+                for filter in stereo::filters(x, y) {
                     let other = predict::analyze(&filter.errors, rate, Compression::High);
-                    let cost = trial[source].bit_len() + other.bit_len() + filter.header.bit_len();
+                    let cost =
+                        trial[source].bit_len() + other.bit_len() + filter.header.bit_len() + 4;
                     if cost < score {
                         let mut pair = [trial[source].clone(), other];
                         pair.swap(0, source);
                         joint = Some((
-                            Pair::Filtered(filter),
+                            Pair::Filtered(source, filter),
                             pair.map(|data| Coded { order, data }),
                         ));
                         score = cost;
@@ -226,6 +189,7 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
     if len < 16 {
         return out;
     }
+    let mut sequence = std::array::from_fn::<_, MAX_CHANNELS, _>(|i| (i, Writer::default()));
     let mode = if channels <= 2 && level == Compression::High {
         let mode = search(&mut planes[..channels], &mut coded[..channels], format.rate);
         for i in 0..channels {
@@ -240,8 +204,8 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
                 let [left, right, ..] = &mut planes;
                 transform(left, right, *n as usize);
             }
-            Pair::Filtered(filter) => {
-                planes[1 - filter.source][1..].copy_from_slice(&filter.errors)
+            Pair::Filtered(source, filter) => {
+                planes[1 - source][1..].copy_from_slice(&filter.errors)
             }
         }
         mode
@@ -258,7 +222,13 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
                 decorrelate(left, right)
             }
             n => {
-                multichannel(&mut out, &mut planes[..n]);
+                surround::arrange(
+                    &mut out,
+                    &mut planes[..n],
+                    &mut sequence[..n],
+                    format.rate,
+                    level,
+                );
                 0
             }
         };
@@ -267,7 +237,7 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
         }
         Pair::Simple(mode)
     };
-    for c in 0..channels {
+    for (c, params) in sequence.into_iter().take(channels) {
         let shift = shifts[c];
         out.put_shift(shift);
         out.put(planes[c][0] as u32, format.bits - shift);
@@ -279,11 +249,15 @@ pub fn encode(info: StreamInfo, chunk: &[i32], level: Compression) -> Writer {
             level,
             &coded[c].data,
         );
+        out.append(&params);
     }
     if channels == 2 {
         match mode {
             Pair::Simple(n) => out.put(n << 1, 4),
-            Pair::Filtered(filter) => out.append(&filter.header),
+            Pair::Filtered(source, filter) => {
+                out.put((filter.mode + source as u32) << 1, 4);
+                out.append(&filter.header);
+            }
         }
     }
     out
@@ -306,31 +280,55 @@ struct Entry {
     mode: u32,
 }
 
+impl Entry {
+    const MODES: [u32; 4] = [1, 3, 4, 6];
+
+    fn advance(self, seen: usize) -> Option<usize> {
+        let target = 1 << self.channel;
+        let source = 1 << self.source;
+        if seen & target != 0 {
+            return None;
+        }
+        match self.mode {
+            0 => Some(seen | target),
+            3 if source != target && seen & source == 0 => Some(seen | source | target),
+            1 | 4 | 6 if seen & source != 0 => Some(seen | target),
+            _ => None,
+        }
+    }
+
+    fn write(self, out: &mut Writer) {
+        out.put(self.channel as u32, 4);
+        out.put(u32::from(self.mode != 0), 1);
+        if self.mode != 0 {
+            let index = Self::MODES.iter().position(|&m| m == self.mode).unwrap();
+            out.put(index as u32, 2);
+            out.put(self.source as u32, 4);
+        }
+    }
+}
+
 fn read_order(r: &mut Reader<impl Read>, entries: &mut [Entry]) -> Result<usize> {
     let n = r.get(4)? as usize + 1;
     if n > entries.len() {
         return Err(InvalidData("too many channel entries"));
     }
     let channels = entries.len();
-    let mut seen = [false; MAX_CHANNELS];
+    let mut seen = 0;
     for entry in &mut entries[..n] {
-        let c = r.get(4)? as usize;
-        if c >= channels || seen[c] {
+        entry.channel = r.get(4)? as usize;
+        if r.get(1)? != 0 {
+            entry.mode = Entry::MODES[r.get(2)? as usize];
+            entry.source = r.get(4)? as usize;
+        }
+        if entry.channel >= channels || entry.source >= channels {
             return Err(InvalidData("invalid channel index"));
         }
-        entry.channel = c;
-        if r.get(1)? != 0 {
-            entry.mode = [1, 3, 4, 6][r.get(2)? as usize];
-            let source = r.get(4)? as usize;
-            if source >= channels || source == c || seen[source] == (entry.mode == 3) {
-                return Err(InvalidData("invalid channel reference"));
-            }
-            entry.source = source;
-            seen[source] = true;
-        }
-        seen[c] = true;
+        seen = entry
+            .advance(seen)
+            .ok_or(InvalidData("invalid channel reference"))?;
     }
-    if !seen[..channels].iter().all(|&v| v) {
+    if seen != (1 << channels) - 1 {
         return Err(InvalidData("incomplete channel map"));
     }
     Ok(n)

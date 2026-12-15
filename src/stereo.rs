@@ -9,7 +9,7 @@ use crate::{
 use std::io::Read;
 
 pub struct Filter {
-    pub source: usize,
+    pub mode: u32,
     pub header: Writer,
     pub errors: Vec<i32>,
 }
@@ -19,9 +19,8 @@ fn scale(x: i32, weight: i32, shift: u32) -> i32 {
     ((input * weight + 128) >> 8) << shift
 }
 
-fn header(mode: usize, shift: u32) -> Writer {
+fn header(shift: u32) -> Writer {
     let mut out = Writer::default();
-    out.put((mode as u32) << 1, 4);
     out.put_shift(shift);
     out
 }
@@ -35,7 +34,7 @@ fn peak(values: &[i32]) -> u32 {
         .leading_zeros()
 }
 
-fn weighted(source: usize, x: &[i32], y: &[i32]) -> Filter {
+fn weighted(x: &[i32], y: &[i32]) -> Filter {
     let mut xy = 0.0;
     let mut xx = 0.0;
     for (&a, &b) in x.iter().zip(y) {
@@ -44,7 +43,7 @@ fn weighted(source: usize, x: &[i32], y: &[i32]) -> Filter {
     }
     let weight = (256.0 * xy / xx.max(1.0)).round().clamp(-512.0, 511.0) as i32;
     let shift = peak(x).saturating_sub(15);
-    let mut header = header(4 + source, shift);
+    let mut header = header(shift);
     header.put(weight as u32, 10);
     let errors = x
         .iter()
@@ -52,7 +51,7 @@ fn weighted(source: usize, x: &[i32], y: &[i32]) -> Filter {
         .map(|(&a, &b)| scale(a, weight, shift) - b)
         .collect();
     Filter {
-        source,
+        mode: 4,
         header,
         errors,
     }
@@ -108,10 +107,10 @@ fn edge(x: &[i32], y: &mut [i32]) -> bool {
     side < direct
 }
 
-fn fir<const N: usize>(source: usize, x: &[i32], y: &[i32]) -> Filter {
+fn fir<const N: usize>(x: &[i32], y: &[i32]) -> Filter {
     let taps = fit::<N>(x, y);
     let shift = peak(x).max(peak(y)).saturating_sub(13);
-    let mut header = header(6 + source, shift);
+    let mut header = header(shift);
     let mut errors = y.to_vec();
     let mid = N / 2;
     let tail = x.len() - mid + 1;
@@ -130,18 +129,14 @@ fn fir<const N: usize>(source: usize, x: &[i32], y: &[i32]) -> Filter {
         *e = predict(w, &taps, shift, 10) - *e;
     }
     Filter {
-        source,
+        mode: 6,
         header,
         errors,
     }
 }
 
-pub fn filters(source: usize, x: &[i32], y: &[i32]) -> [Filter; 3] {
-    [
-        weighted(source, x, y),
-        fir::<8>(source, x, y),
-        fir::<16>(source, x, y),
-    ]
+pub fn filters(x: &[i32], y: &[i32]) -> [Filter; 3] {
+    [weighted(x, y), fir::<8>(x, y), fir::<16>(x, y)]
 }
 
 pub fn restore_pair(
