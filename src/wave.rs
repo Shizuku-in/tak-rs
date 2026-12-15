@@ -169,14 +169,16 @@ impl Header {
         mut encoder: Encoder<impl Write>,
         tags: Option<&tak::ApeTag>,
     ) -> Result<()> {
+        let mut last_track = None;
         if let Some(sheet) = tags.and_then(|tag| tag.text("CUESHEET")) {
             let mut info = encoder.info();
             info.total_samples = self.samples;
-            tak::cue_tracks(sheet, info)?;
+            last_track = tak::cue_tracks(sheet, info)?.last().map(|t| t.start);
         }
         let width = self.format.bits as usize / 8;
         let stride = align(self.format);
         let mut left = self.samples.map(|n| n * stride);
+        let mut count = 0;
         let mut bytes = Vec::new();
         let mut samples = Vec::new();
         loop {
@@ -198,6 +200,7 @@ impl Header {
             if !n.is_multiple_of(stride) {
                 return Err(InvalidData("partial PCM sample"));
             }
+            count += n / stride;
             samples.clear();
             samples.extend(bytes.chunks_exact(width).map(|s| match *s {
                 [a] => i32::from(a) - 128,
@@ -206,6 +209,9 @@ impl Header {
                 _ => unreachable!(),
             }));
             encoder.write_samples(&samples)?;
+        }
+        if last_track.is_some_and(|start| start >= count) {
+            return Err(InvalidData("invalid CUE position"));
         }
         let mut output = encoder.finish()?;
         if let Some(tags) = tags {
@@ -329,4 +335,30 @@ pub fn decode(
     }
     out.flush()?;
     Ok(patch.then(|| wave_header(info, Some(count), true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rf64_carries_pcm_length_past_four_gib() {
+        let format = Format {
+            rate: 44100,
+            channels: 2,
+            bits: 16,
+        };
+        let samples = (1 << 30) + 3;
+        let info = Encoder::streaming(io::sink(), format, samples)
+            .unwrap()
+            .info();
+        let data = wave_header(info, Some(samples), false);
+        assert_eq!(&data[..4], b"RF64");
+        assert_eq!(u64le(&data[20..]), 72 + 4 * samples);
+        assert_eq!(u64le(&data[28..]), 4 * samples);
+        assert_eq!(u64le(&data[36..]), samples);
+        let parsed = Header::read(&mut data.as_slice(), false).unwrap();
+        assert_eq!(parsed.samples, Some(samples));
+        assert_eq!(parsed.tail, Some(0));
+    }
 }

@@ -86,6 +86,18 @@ fn wav_metadata_pipes_and_failed_outputs() {
             .success()
     );
     assert!(!dir.join("bad.wav").exists());
+    fs::write(dir.join("late.cue"), "TRACK 01 AUDIO\nINDEX 01 00:01:00\n").unwrap();
+    let invalid = run(&[
+        "encode",
+        "--ignore-size",
+        "--cue",
+        "late.cue",
+        "in.wav",
+        "-o",
+        "failed.tak",
+    ]);
+    assert!(!invalid.status.success());
+    assert!(!dir.join("failed.tak").exists());
     assert!(!run(&["encode", "in.wav", "-o", "in.wav"]).status.success());
     assert_eq!(fs::read(dir.join("in.wav")).unwrap(), wav);
     fs::remove_dir_all(dir).unwrap();

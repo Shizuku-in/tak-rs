@@ -74,6 +74,10 @@ impl StreamInfo {
         total_samples: Option<u64>,
         level: Compression,
     ) -> Result<Self> {
+        // Older files may use a wider range, including their embedded WAV.
+        if !(8000..=192000).contains(&format.rate) {
+            return Err(Unsupported("expected a sample rate of 8000..192000 Hz"));
+        }
         format.validate()?;
         if let Some(layout) = layout
             && (!(1..=format.bits).contains(&layout.valid_bits)
@@ -153,11 +157,7 @@ impl StreamInfo {
             bits,
             channels,
         };
-        format.validate_channels()?;
-        // Accept the wider rate range used by earlier versions of this encoder.
-        if rate > 262144 {
-            return Err(Unsupported("unsupported sample rate"));
-        }
+        format.validate()?;
         let layout = if r.get(1)? != 0 {
             let valid_bits = r.get(5)? + 1;
             if valid_bits > bits {
