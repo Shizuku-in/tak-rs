@@ -14,6 +14,7 @@ mod error;
 mod frame;
 mod legacy;
 mod md5;
+mod parallel;
 mod predict;
 mod residual;
 mod seek;

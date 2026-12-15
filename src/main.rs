@@ -17,7 +17,7 @@ use tak::{
 };
 
 const USAGE: &str =
-    "Usage: tak encode [--fast|--high] [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
+    "Usage: tak encode [--fast|--high] [--threads N] [--no-wave] [--ignore-size] [--cue FILE] INPUT.wav -o OUTPUT.tak
        tak decode [--no-wave] [--start N] [--samples N] INPUT.tak -o OUTPUT.wav
        tak decode --track N [--cue FILE] INPUT.tak -o TRACK.wav
        tak info INPUT.tak
@@ -32,6 +32,7 @@ Use - for stdin or stdout. --no-wave discards the original WAV metadata.
 #[derive(Default)]
 struct Options {
     compression: Compression,
+    threads: Option<u8>,
     no_wave: bool,
     ignore_size: bool,
     start: u64,
@@ -60,6 +61,14 @@ fn options(cmd: &OsStr, args: &[OsString]) -> Result<Options> {
                 };
             }
             Some("--no-wave") => out.no_wave = true,
+            Some("--threads") if cmd == "encode" && out.threads.is_none() => {
+                out.threads = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or(InvalidInput("expected a thread count from 1 to 255"))?,
+                );
+            }
             Some("--ignore-size") if cmd == "encode" => out.ignore_size = true,
             Some("--start") if cmd == "decode" => out.start = number()?,
             Some("--samples") if cmd == "decode" => out.samples = Some(number()?),
@@ -142,6 +151,7 @@ fn encode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
     let config = EncoderConfig {
         format: header.format,
         compression: opt.compression,
+        threads: opt.threads.unwrap_or(1),
         layout: header.layout,
         wave,
     };

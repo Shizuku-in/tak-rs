@@ -47,6 +47,48 @@ fn fragmented_stream_preserves_frame_boundaries_and_trailing_data() {
 }
 
 #[test]
+fn parallel_frames_preserve_bytes_with_uneven_chunks_and_a_short_tail() {
+    let mut seed = 19u32;
+    let samples: Vec<_> = (0..4096 * 2 * 7 + 6)
+        .map(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i / 8192 % 2 == 0 {
+                (seed as i32) >> 16
+            } else {
+                0
+            }
+        })
+        .collect();
+    let encode = |threads| {
+        let mut config = tak::EncoderConfig::from(PCM);
+        config.threads = threads;
+        let mut encoder = Encoder::new(Cursor::new(Vec::new()), config).unwrap();
+        for chunk in samples.chunks(251) {
+            encoder.write_samples(chunk).unwrap();
+        }
+        encoder.finish().unwrap().into_inner()
+    };
+    let single = encode(1);
+    assert_eq!(encode(3), single);
+    assert_eq!(encode(9), single);
+    assert_eq!(tak::decode(&single).unwrap().samples, samples);
+}
+
+#[test]
+fn parallel_encoder_stops_after_output_failure() {
+    let mut config = tak::EncoderConfig::from(PCM);
+    config.threads = 2;
+    let mut bytes = [0; 32];
+    let mut encoder = Encoder::streaming(&mut bytes[..], config, 4 * 4096).unwrap();
+    assert!(matches!(
+        encoder.write_samples(&[0; 4 * 8192]),
+        Err(Error::Io(_))
+    ));
+    assert!(encoder.write_samples(&[1, 2]).is_err());
+    assert!(encoder.finish().is_err());
+}
+
+#[test]
 fn high_compression_recovers_an_inverted_channel_with_a_six_sample_delay() {
     let mut seed = 233u32;
     let noise: Vec<_> = (0..2054)

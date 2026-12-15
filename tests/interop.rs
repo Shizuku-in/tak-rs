@@ -126,6 +126,9 @@ fn interop() {
         for level in [None, Some("--fast"), Some("--high")] {
             let mut encoder = rust();
             encoder.arg("encode").args(level);
+            if level == Some("--high") {
+                encoder.args(["--threads", "3"]);
+            }
             run(encoder, &["input.wav", "-o", "rust.tak"]);
             run(reference(), &["-d", "rust.tak", "ref.wav"]);
             check("ref.wav");

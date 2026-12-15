@@ -5,8 +5,8 @@ use crate::{
     Format, PcmLayout, Result, StreamInfo, WaveMetadata,
     bits::{Writer, crc24},
     container::MAX_SAMPLES,
-    frame,
     md5::Md5,
+    parallel::{Packet, Queue},
 };
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -24,6 +24,8 @@ pub enum Compression {
 pub struct EncoderConfig {
     pub format: Format,
     pub compression: Compression,
+    /// Frames to compress concurrently. The default of 1 uses only the calling thread.
+    pub threads: u8,
     pub layout: Option<PcmLayout>,
     pub wave: Option<WaveMetadata>,
 }
@@ -33,6 +35,7 @@ impl From<Format> for EncoderConfig {
         Self {
             format,
             compression: Compression::default(),
+            threads: 1,
             layout: None,
             wave: None,
         }
@@ -51,7 +54,9 @@ pub struct Encoder<W> {
     output: W,
     info: StreamInfo,
     compression: Compression,
-    samples: Vec<i32>,
+    threads: u8,
+    queue: Queue,
+    packet: Packet,
     values: u64,
     bytes: u64,
     failed: bool,
@@ -92,6 +97,9 @@ impl<W: Write> Encoder<W> {
         total_samples: Option<u64>,
         file: Option<FileHeader<W>>,
     ) -> Result<Self> {
+        if config.threads == 0 {
+            return Err(InvalidInput("expected a positive thread count"));
+        }
         let info = StreamInfo::new(
             config.format,
             config.layout,
@@ -102,7 +110,9 @@ impl<W: Write> Encoder<W> {
             output,
             info,
             compression: config.compression,
-            samples: Vec::with_capacity(info.frame_samples() * info.format.channels),
+            threads: config.threads,
+            queue: Queue::default(),
+            packet: Packet::default(),
             values: 0,
             bytes: 0,
             failed: false,
@@ -155,11 +165,11 @@ impl<W: Write> Encoder<W> {
         // Keep one full frame pending until another sample proves it isn't last.
         let size = self.info.frame_samples() * format.channels;
         while !samples.is_empty() {
-            if self.samples.len() == size {
+            if self.packet.samples.len() == size {
                 self.write_frame(false)?;
             }
-            let n = samples.len().min(size - self.samples.len());
-            self.samples.extend_from_slice(&samples[..n]);
+            let n = samples.len().min(size - self.packet.samples.len());
+            self.packet.samples.extend_from_slice(&samples[..n]);
             self.values += n as u64;
             samples = &samples[n..];
         }
@@ -168,9 +178,8 @@ impl<W: Write> Encoder<W> {
 
     fn write_frame(&mut self, last: bool) -> Result<usize> {
         let channels = self.info.format.channels;
-        let first = (self.values - self.samples.len() as u64) / channels as u64;
+        let first = (self.values - self.packet.samples.len() as u64) / channels as u64;
         let index = first / self.info.frame_samples() as u64;
-        let mut out = Vec::new();
         let mut h = Writer::default();
         // Include stream information at roughly two-second intervals and at EOF.
         let interval = 2 * u64::from(self.info.format.rate) / self.info.frame_samples() as u64;
@@ -179,23 +188,36 @@ impl<W: Write> Encoder<W> {
         h.put((u32::from(repeat) << 1) | u32::from(last), 3);
         h.put(index as u32, 21);
         if last {
-            h.put((self.samples.len() / channels - 1) as u32, 16);
+            h.put((self.packet.samples.len() / channels - 1) as u32, 16);
         }
         if repeat {
             self.info.write(&mut h);
             h.put(0, 6);
         }
-        h.finish(&mut out);
-        frame::encode(self.info, &self.samples, self.compression).finish(&mut out);
-        if let Some(file) = &mut self.file {
-            file.md5.update_pcm(&self.samples, self.info.format.bits);
-        }
+        h.finish(&mut self.packet.bytes);
         self.failed = true;
-        self.output.write_all(&out)?;
+        let mut len = 0;
+        if self
+            .queue
+            .submit(&mut self.packet, self.info, self.compression, self.threads)?
+        {
+            len = self.flush_packet()?;
+        }
         self.failed = false;
-        self.bytes += out.len() as u64;
-        self.samples.clear();
-        Ok(out.len())
+        Ok(len)
+    }
+
+    fn flush_packet(&mut self) -> Result<usize> {
+        let len = self.packet.bytes.len();
+        self.output.write_all(&self.packet.bytes)?;
+        if let Some(file) = &mut self.file {
+            file.md5
+                .update_pcm(&self.packet.samples, self.info.format.bits);
+        }
+        self.bytes += len as u64;
+        self.packet.samples.clear();
+        self.packet.bytes.clear();
+        Ok(len)
     }
 
     /// Finalize a nonempty stream, flush it and return the underlying writer.
@@ -214,7 +236,11 @@ impl<W: Write> Encoder<W> {
         {
             return Err(InvalidInput("sample count mismatch"));
         }
-        let len = self.write_frame(true)?;
+        let mut len = self.write_frame(true)?;
+        while let Some(packet) = self.queue.next()? {
+            self.packet = packet;
+            len = self.flush_packet()?;
+        }
         if let Some(file) = self.file.take() {
             self.info.total_samples = Some(self.values / channels);
             let header = self.header(Some((len, file.md5.finish())));

@@ -13,7 +13,7 @@ target/release/tak decode output.tak -o restored.wav
 target/release/tak decode --start 44100 --samples 22050 output.tak -o clip.wav
 ```
 
-Use `encode --fast` for speed or `encode --high` for compression. All three settings are lossless.
+Use `encode --fast` for speed or `encode --high` for compression. All three settings are lossless. Add `--threads 4` to encode four frames in parallel. The default is one thread.
 
 Full decodes check frame CRCs and any stored audio MD5. They restore up to 1 MiB of WAV metadata from files. Use `--no-wave` to discard it. Clips count samples per channel from zero and use a new WAV header.
 
