@@ -64,15 +64,17 @@ pub fn predict(history: &[i32], taps: &[i32], shift: u32, frac: u32) -> i32 {
     (sum >> frac).clamp(-8192, 8191) << shift
 }
 
-const MAX_ORDER: usize = 128;
 const ORDERS: [usize; 15] = [
     4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 224, 256,
 ];
-const MAX_TAPS: usize = ORDERS[ORDERS.len() - 1];
+const MAX_ORDER: usize = ORDERS[ORDERS.len() - 1];
+const TRIAL_ORDER: usize = 64;
+const SAMPLES_PER_TAP: usize = 16;
+const MIN_BLOCK: usize = ORDERS[0] * SAMPLES_PER_TAP;
 
 fn restore(values: &mut [i32], taps: &[i32], shift: u32, frac: u32) {
     let order = taps.len();
-    let mut coeff = [0i16; MAX_TAPS];
+    let mut coeff = [0i16; MAX_ORDER];
     for (k, &tap) in coeff.iter_mut().zip(taps) {
         let Ok(t) = i16::try_from(tap) else {
             for i in order..values.len() {
@@ -87,7 +89,7 @@ fn restore(values: &mut [i32], taps: &[i32], shift: u32, frac: u32) {
     // Mirroring the ring keeps each dot product contiguous. Shift each
     // reconstructed sample just once, including reused subframe history.
     let (initial, rest) = values.split_at_mut(order);
-    let mut history = [0i16; 2 * MAX_TAPS];
+    let mut history = [0i16; 2 * MAX_ORDER];
     for (h, &v) in history.iter_mut().zip(&*initial) {
         *h = (v >> shift) as i16;
     }
@@ -132,7 +134,7 @@ fn autocorrelation(values: &[i32], limit: usize) -> [f64; MAX_ORDER + 1] {
 }
 
 // Levinson-Durbin gives an error estimate at every supported order in one pass.
-fn fit(values: &[i32], limit: usize) -> ([i32; MAX_ORDER], usize) {
+fn fit(values: &[i32], limit: usize, first: bool) -> ([i32; MAX_ORDER], usize) {
     let corr = autocorrelation(values, limit);
     let mut reflection = [0; MAX_ORDER];
     let mut taps = [0.0; MAX_ORDER];
@@ -159,8 +161,9 @@ fn fit(values: &[i32], limit: usize) -> ([i32; MAX_ORDER], usize) {
         let q = ((k * f64::from(scale)).round() as i32).clamp(-scale, scale - 1);
         reflection[i] = q * (512 / scale);
         if let Some(index) = ORDERS.iter().position(|&n| n == i + 1) {
-            // Allow roughly 14 bits per tap for coefficients and warmup samples.
-            let cost = values.len() as f64 * 0.5 * energy.log2() + 14.0 * (i + 1) as f64;
+            // Later subframes reuse history, so only the first pays for warmup.
+            let overhead = if first { 8.0 } else { 5.0 };
+            let cost = values.len() as f64 * 0.5 * energy.log2() + overhead * (i + 1) as f64;
             if cost < score {
                 score = cost;
                 best = index;
@@ -234,10 +237,15 @@ impl Block {
 }
 
 pub fn analyze(values: &[i32], rate: u32, level: Compression) -> Block {
-    block(values, 0, rate, level)
+    let limit = if level == Compression::Fast {
+        16
+    } else {
+        TRIAL_ORDER
+    };
+    block(values, 0, rate, limit)
 }
 
-fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Block {
+fn block(signal: &[i32], start: usize, rate: u32, limit: usize) -> Block {
     let values = &signal[start..];
     let mut out = Block {
         plan: residual::Plan::new(values, rate),
@@ -245,16 +253,12 @@ fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Block {
     };
     out.header.put(0, 1);
     let peak = values.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-    if values.len() < 64 || peak == 0 {
+    if values.len() < MIN_BLOCK || peak == 0 {
         return out;
     }
 
-    let limit = match level {
-        Compression::Fast => 16,
-        Compression::Balanced => 64,
-        Compression::High => MAX_ORDER,
-    };
-    let (reflection, index) = fit(values, limit.min(values.len() / 2));
+    let limit = limit.min(values.len() / SAMPLES_PER_TAP);
+    let (reflection, index) = fit(values, limit, start == 0);
     let order = ORDERS[index];
     let mut taps = reflection;
     let taps = &mut taps[..order];
@@ -303,28 +307,35 @@ fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Block {
     }
 }
 
-// Minimize the actual payload and boundary bits over a small grid of valid
-// cuts. Every nonfinal segment must supply enough history for any LPC order.
 pub fn write(out: &mut Writer, values: &[i32], rate: u32, level: Compression, full: &Block) {
+    // Only search long filters after channel selection. Keep the shorter
+    // filter if quantization erases the estimated gain.
+    let refined = (level == Compression::High && values.len() / SAMPLES_PER_TAP > TRIAL_ORDER)
+        .then(|| block(values, 0, rate, MAX_ORDER));
+    let full = refined
+        .as_ref()
+        .filter(|b| b.bit_len() < full.bit_len())
+        .unwrap_or(full);
     if !split(out, values, rate, level, full.bit_len()) {
         out.put(0, 3);
         full.write(out, values);
     }
 }
 
+// Minimize payload and boundary bits over a small grid of valid cuts.
 fn split(out: &mut Writer, values: &[i32], rate: u32, level: Compression, limit: usize) -> bool {
     const MAX_PARTS: usize = 6;
     // Two predictor flags, two residual headers and a boundary already cost 22 bits.
     if limit <= 22 {
         return false;
     }
-    let parts = match level {
+    let (parts, order) = match level {
         Compression::Fast => return false,
-        Compression::Balanced => 2,
-        Compression::High => MAX_PARTS,
+        Compression::Balanced => (2, TRIAL_ORDER),
+        Compression::High => (MAX_PARTS, MAX_ORDER),
     };
     let step = (rate as usize).div_ceil(2048) * 8;
-    if values.len() < parts * (MAX_ORDER + step) {
+    if values.len() < parts * (MIN_BLOCK + step) {
         return false;
     }
     let mut ends = [0; MAX_PARTS + 1];
@@ -345,7 +356,13 @@ fn split(out: &mut Writer, values: &[i32], rate: u32, level: Compression, limit:
             if (start == 0 && end == parts) || costs[start] >= costs[end] {
                 continue;
             }
-            let code = block(&values[..ends[end]], ends[start], rate, level);
+            // The preceding interval is available on every path to this cut.
+            let history = if start == 0 {
+                order
+            } else {
+                order.min(ends[start] - ends[start - 1])
+            };
+            let code = block(&values[..ends[end]], ends[start], rate, history);
             let cost = costs[start] + code.bit_len() + if start == 0 { 0 } else { 6 };
             if cost < costs[end] {
                 costs[end] = cost;
@@ -410,7 +427,7 @@ pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Re
                 integrate(&mut values[start..first], warmup);
             }
             let shift = r.shift()?;
-            let mut taps = [0; MAX_TAPS];
+            let mut taps = [0; MAX_ORDER];
             let taps = &mut taps[..order];
             let frac = coefficients(r, taps)?;
             residual::decode(r, &mut values[first..end], rate)?;
@@ -474,17 +491,29 @@ mod tests {
 
     #[test]
     fn long_period_pcm_benefits_from_high_order_lpc() {
-        // A 29-sample period needs a filter longer than 24 taps.
-        let period: Vec<_> = (0..29).map(|i| (i * i % 29 - 14) * 400_001).collect();
-        let values = period.repeat(128);
+        let short: Vec<_> = (0..29).map(|i| (i * i % 29 - 14) * 400_001).collect();
+        check_period(&short, 128, Compression::Balanced);
+
+        // A 241-sample period requires the final 256-tap search.
+        let mut seed = 233u32;
+        let long: Vec<_> = (0..241)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32) >> 20
+            })
+            .collect();
+        check_period(&long, 22, Compression::High);
+    }
+
+    fn check_period(period: &[i32], count: usize, level: Compression) {
+        let values = period.repeat(count);
         let mut direct = Writer::default();
         direct.put(0, 1);
         residual::encode(&mut direct, &values, 48000);
 
-        let full = analyze(&values, 48000, Compression::Balanced);
+        let full = analyze(&values, 48000, level);
         let mut encoded = Writer::default();
-        encoded.put(0, 3);
-        full.write(&mut encoded, &values);
+        write(&mut encoded, &values, 48000, level, &full);
         assert!(encoded.bit_len() < 3 + direct.bit_len());
 
         let mut bytes = Vec::new();
