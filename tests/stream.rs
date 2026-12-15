@@ -47,6 +47,28 @@ fn fragmented_stream_preserves_frame_boundaries_and_trailing_data() {
 }
 
 #[test]
+fn high_compression_recovers_an_inverted_channel_with_a_six_sample_delay() {
+    let mut seed = 233u32;
+    let noise: Vec<_> = (0..2054)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32) >> 9
+        })
+        .collect();
+    let samples: Vec<_> = (6..noise.len())
+        .flat_map(|i| [noise[i], -noise[i - 6]])
+        .collect();
+    let mut config = tak::EncoderConfig::from(Format { bits: 24, ..PCM });
+    config.compression = tak::Compression::High;
+    let mut encoder = Encoder::streaming(Vec::new(), config, 2048).unwrap();
+    encoder.write_samples(&samples).unwrap();
+    let bytes = encoder.finish().unwrap();
+    // Independent white noise costs almost three bytes per sample.
+    assert!(bytes.len() < samples.len() * 5 / 2);
+    assert_eq!(tak::decode(&bytes).unwrap().samples, samples);
+}
+
+#[test]
 fn nonseekable_stream_requires_exact_sample_count() {
     let mut encoder = Encoder::streaming(Vec::new(), PCM, 1).unwrap();
     encoder.write_samples(&[1]).unwrap();

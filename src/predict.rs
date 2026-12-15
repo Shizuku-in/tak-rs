@@ -12,10 +12,6 @@ use crate::{
 };
 use std::io::Read;
 
-fn shift(r: &mut Reader<impl Read>) -> Result<u32> {
-    Ok(if r.get(1)? != 0 { 1 + r.get(4)? } else { 0 })
-}
-
 fn coefficients(r: &mut Reader<impl Read>, order: usize) -> Result<(Vec<i32>, u32)> {
     let precision = r.get(1)? + 5;
     let reduction = if r.get(1)? == 0 { 0 } else { r.get(3)? + 1 };
@@ -60,7 +56,7 @@ fn expand(taps: &mut [i32], reduction: u32) {
     }
 }
 
-fn predict(history: &[i32], taps: &[i32], shift: u32, frac: u32) -> i32 {
+pub fn predict(history: &[i32], taps: &[i32], shift: u32, frac: u32) -> i32 {
     let mut sum = 1i32 << (frac - 1);
     for (&value, &tap) in history.iter().zip(taps) {
         let input = (value >> shift) as i16 as i32;
@@ -218,10 +214,7 @@ fn block(signal: &[i32], start: usize, rate: u32, level: Compression) -> Writer 
         .iter()
         .fold(peak, |m, v| m.max(v.unsigned_abs()));
     let shift = (32 - peak.leading_zeros()).saturating_sub(13);
-    candidate.put(u32::from(shift != 0), 1);
-    if shift != 0 {
-        candidate.put(shift - 1, 4);
-    }
+    candidate.put_shift(shift);
     write_coefficients(&mut candidate, &reflection[..order]);
     // Accumulate one tap across all samples at a time for vectorization.
     let inputs: Vec<_> = values.iter().map(|&v| v >> shift).collect();
@@ -337,7 +330,7 @@ pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Re
                 residual::decode(r, &mut values[start..first], rate)?;
                 integrate(&mut values[start..first], warmup);
             }
-            let shift = shift(r)?;
+            let shift = r.shift()?;
             let (taps, frac) = coefficients(r, order)?;
             residual::decode(r, &mut values[first..end], rate)?;
             for i in first..end {
@@ -349,86 +342,6 @@ pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Re
         start = end;
     }
     Ok(())
-}
-
-pub fn restore_pair(
-    r: &mut Reader<impl Read>,
-    left: &mut [i32],
-    right: &mut [i32],
-    mode: u32,
-) -> Result<()> {
-    if mode < 4 {
-        for (l, r) in left.iter_mut().zip(right) {
-            match mode {
-                1 => *r = r.wrapping_add(*l),
-                2 => *l = r.wrapping_sub(*l),
-                3 => {
-                    *l = l.wrapping_sub(*r >> 1);
-                    *r = r.wrapping_add(*l);
-                }
-                _ => {}
-            }
-        }
-        return Ok(());
-    }
-    let (source, target) = if mode.is_multiple_of(2) {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    let shift = shift(r)?;
-    if mode < 6 {
-        let weight = r.signed(10)?;
-        for (x, y) in source.iter().zip(target) {
-            let value = ((*x >> shift).wrapping_mul(weight).wrapping_add(128) >> 8) << shift;
-            *y = value.wrapping_sub(*y);
-        }
-    } else {
-        let order = 8 << r.get(1)?;
-        if source.len() < order {
-            return Err(InvalidData("short stereo subframe"));
-        }
-        let prefix = r.get(1)? != 0;
-        let suffix = r.get(1)? != 0;
-        let mut taps = [0; 16];
-        for group in taps[..order].as_chunks_mut::<4>().0 {
-            let width = 14 - r.get(3)?;
-            for tap in group {
-                *tap = r.signed(width)?;
-            }
-        }
-        let mid = order / 2;
-        for (i, y) in target.iter_mut().enumerate() {
-            if i < mid || i + mid > source.len() {
-                if (i < mid && prefix) || (i >= mid && suffix) {
-                    *y = y.wrapping_add(source[i]);
-                }
-            } else {
-                *y = predict(&source[i - mid..i + mid], &taps[..order], shift, 10).wrapping_sub(*y);
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn stereo(
-    r: &mut Reader<impl Read>,
-    left: &mut [i32],
-    right: &mut [i32],
-    rate: u32,
-) -> Result<()> {
-    let mut start = 1;
-    if r.get(1)? != 0 {
-        let end = 1 + r.get(6)? as usize * (rate as usize).div_ceil(2048) * 8;
-        if end <= 1 || end >= left.len() {
-            return Err(InvalidData("invalid stereo boundary"));
-        }
-        let mode = r.get(3)?;
-        restore_pair(r, &mut left[1..end], &mut right[1..end], mode)?;
-        start = end;
-    }
-    let mode = r.get(3)?;
-    restore_pair(r, &mut left[start..], &mut right[start..], mode)
 }
 
 #[cfg(test)]

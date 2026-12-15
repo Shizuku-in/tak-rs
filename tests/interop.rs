@@ -46,7 +46,14 @@ fn signal(rate: u32, channels: usize, bits: u32) -> Audio {
         };
         samples.push(a);
         if channels >= 2 {
-            samples.push(if i % 503 == 0 { peak - 1 } else { a / 2 });
+            // Exercise cross-channel prediction at full scale and across a delay.
+            let right = match i {
+                8192..12288 => a / 2,
+                12288.. if channels == 2 => samples[samples.len() - 13],
+                _ if i % 503 == 0 => peak - 1,
+                _ => a / 2,
+            };
+            samples.push(right);
             for c in 2..channels as i32 {
                 samples.push(match c {
                     2 => a,

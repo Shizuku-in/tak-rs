@@ -65,6 +65,14 @@ impl Writer {
         self.put(other.pending as u32, other.used);
     }
 
+    pub fn put_shift(&mut self, shift: u32) {
+        debug_assert!(shift <= 16);
+        self.put(u32::from(shift != 0), 1);
+        if shift != 0 {
+            self.put(shift - 1, 4);
+        }
+    }
+
     pub fn finish(mut self, out: &mut Vec<u8>) {
         self.bytes
             .extend_from_slice(&self.pending.to_le_bytes()[..self.used.div_ceil(8) as usize]);
@@ -141,6 +149,14 @@ impl<'a, R: Read> Reader<'a, R> {
     pub fn signed(&mut self, width: u32) -> Result<i32> {
         let shift = 32 - width;
         Ok(((self.get(width)? << shift) as i32) >> shift)
+    }
+
+    pub fn shift(&mut self) -> Result<u32> {
+        Ok(if self.get(1)? == 0 {
+            0
+        } else {
+            self.get(4)? + 1
+        })
     }
 
     pub fn finish(mut self) -> Result<u64> {

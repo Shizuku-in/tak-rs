@@ -261,7 +261,7 @@ fn channel(
     v: &mut [i32],
     info: StreamInfo,
 ) -> Result<(u32, Option<Filter>)> {
-    let shift = if r.get(1)? == 0 { 0 } else { r.get(4)? + 1 };
+    let shift = r.shift()?;
     if shift >= info.format.bits {
         return Err(InvalidData("invalid legacy shift"));
     }

@@ -17,6 +17,7 @@ mod md5;
 mod predict;
 mod residual;
 mod seek;
+mod stereo;
 
 pub use ape::{ApeItem, ApeTag, ApeValue};
 pub use container::{Metadata, PcmLayout, StreamInfo, WaveMetadata};
