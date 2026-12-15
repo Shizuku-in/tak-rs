@@ -249,6 +249,13 @@ impl Plan {
         let mut modes = Vec::with_capacity(count);
         let (first, mut total) = costs(if count == 1 { values } else { &values[..block] });
         modes.push(first as u8);
+        if first == 0 && (count == 1 || values[block..].iter().all(|&v| v == 0)) {
+            return Self {
+                modes,
+                block,
+                bits: 7,
+            };
+        }
         let mut fixed = total;
         let mut prev = first;
         let mut path = [[0u8; 4]; 128];

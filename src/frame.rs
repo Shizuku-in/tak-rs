@@ -92,16 +92,20 @@ enum Pair {
 // A single side code can be combined with the left, right or mid channel.
 // Independent channels may use different orders, joint trials share one.
 fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
+    let duplicate = planes.len() == 2 && planes[0] == planes[1];
     let mut joint = None;
     let mut score = usize::MAX;
     for order in 0..=3 {
         let mut trial = [predict::Block::default(), predict::Block::default()];
         for (i, plane) in planes.iter_mut().enumerate() {
             difference(plane, order);
+            if duplicate && i == 1 {
+                continue;
+            }
             trial[i] = predict::analyze(&plane[1..], rate, Compression::High);
             coded[i].keep(order, &trial[i]);
         }
-        if planes.len() != 2 {
+        if planes.len() != 2 || duplicate {
             continue;
         }
         if order <= 1 && planes[0].len() >= 128 {
@@ -147,6 +151,13 @@ fn search(planes: &mut [Vec<i32>], coded: &mut [Coded], rate: u32) -> Pair {
             joint = Some((Pair::Simple(mode), pair.map(|data| Coded { order, data })));
             score = cost;
         }
+    }
+    if duplicate {
+        // A zero side channel already has the shortest possible code.
+        let zero = vec![0; planes[0].len() - 1];
+        coded[1].order = coded[0].order;
+        coded[1].data = predict::analyze(&zero, rate, Compression::High);
+        return Pair::Simple(u32::from(coded[0].data.bit_len() > coded[1].data.bit_len()));
     }
     if score < 4 + coded.iter().map(|c| c.data.bit_len()).sum::<usize>() {
         let (mode, pair) = joint.unwrap();

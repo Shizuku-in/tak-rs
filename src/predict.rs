@@ -106,8 +106,9 @@ fn restore(values: &mut [i32], taps: &[i32], shift: u32, frac: u32) {
 
 // Taper both ends to reduce the influence of frame boundaries on the fit.
 fn autocorrelation(values: &[i32], limit: usize) -> [f64; MAX_ORDER + 1] {
+    const CHUNK: usize = 12;
     let mut corr = [0.0; MAX_ORDER + 1];
-    let mut padded = vec![0.0; limit + values.len()];
+    let mut padded = vec![0.0; limit + values.len().next_multiple_of(CHUNK)];
     for (x, &v) in padded[limit..].iter_mut().zip(values) {
         *x = f64::from(v);
     }
@@ -117,11 +118,16 @@ fn autocorrelation(values: &[i32], limit: usize) -> [f64; MAX_ORDER + 1] {
         padded[limit + i] *= weight;
         padded[limit + values.len() - 1 - i] *= weight;
     }
-    for w in padded.windows(limit + 1) {
-        for (acc, &x) in corr.iter_mut().zip(w.iter().rev()) {
-            *acc += w[limit] * x;
+    // Accumulate adjacent lags together, reusing each sum for a full chunk.
+    for w in padded.windows(limit + CHUNK).step_by(CHUNK) {
+        let x = w.last_chunk::<CHUNK>().unwrap();
+        for (acc, y) in corr.iter_mut().zip(w.array_windows::<CHUNK>()) {
+            for i in 0..CHUNK {
+                *acc += x[i] * y[i];
+            }
         }
     }
+    corr[..=limit].reverse();
     corr
 }
 
@@ -308,6 +314,10 @@ pub fn write(out: &mut Writer, values: &[i32], rate: u32, level: Compression, fu
 
 fn split(out: &mut Writer, values: &[i32], rate: u32, level: Compression, limit: usize) -> bool {
     const MAX_PARTS: usize = 6;
+    // Two predictor flags, two residual headers and a boundary already cost 22 bits.
+    if limit <= 22 {
+        return false;
+    }
     let parts = match level {
         Compression::Fast => return false,
         Compression::Balanced => 2,
