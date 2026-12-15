@@ -183,7 +183,11 @@ fn encode(input: &OsStr, output: &OsStr, opt: Options) -> Result<()> {
         header.encode(&mut source, encoder, tags.as_ref())
     } else {
         create_output(output, |file| {
-            let encoder = Encoder::new(BufWriter::new(file), config)?;
+            let output = BufWriter::new(file);
+            let encoder = match header.samples {
+                Some(n) => Encoder::with_sample_count(output, config, n)?,
+                None => Encoder::new(output, config)?,
+            };
             header.encode(&mut source, encoder, tags.as_ref())
         })
     }
@@ -335,6 +339,9 @@ fn info(input: &OsStr) -> Result<()> {
     }
     if let Some([a, b, c]) = meta.encoder_version {
         writeln!(out, "Encoder: TAK {a}.{b}.{c}")?;
+    }
+    if let Some((stride, points)) = meta.seek_table() {
+        writeln!(out, "Seek points: {} (every {stride} frames)", points.len())?;
     }
     if let Some(wave) = &meta.wave {
         writeln!(out, "WAV header: {} bytes", wave.head.len())?;

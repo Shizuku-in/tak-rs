@@ -271,6 +271,17 @@ pub struct Metadata {
     pub(crate) table: Option<SeekTable>,
 }
 
+impl Metadata {
+    /// Legacy seek points as a frame interval and offsets relative to the first frame.
+    /// Entry zero points to the frame one interval after frame zero.
+    /// Recovering a damaged frame discards the table.
+    pub fn seek_table(&self) -> Option<(u64, &[u64])> {
+        self.table
+            .as_ref()
+            .map(|t| (t.stride, t.offsets.as_slice()))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SeekTable {
     pub stride: u64,
@@ -278,6 +289,18 @@ pub(crate) struct SeekTable {
 }
 
 impl SeekTable {
+    pub fn write(&self, out: &mut Vec<u8>) {
+        let count = self.offsets.len() as u32;
+        out.push(2);
+        out.extend_from_slice(&(7 + count * 5).to_le_bytes()[..3]);
+        let start = out.len();
+        out.extend((count | ((self.stride as u32 - 1) << 21)).to_le_bytes());
+        for offset in &self.offsets {
+            out.extend_from_slice(&offset.to_le_bytes()[..5]);
+        }
+        out.extend(crc24(&out[start..]));
+    }
+
     fn read(data: &[u8]) -> Result<Self> {
         let Some((header, entries)) = data.split_first_chunk::<4>() else {
             return Err(InvalidData("short seek table"));

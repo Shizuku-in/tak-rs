@@ -282,6 +282,37 @@ fn recover_frames_after_crc_damage_deletion_and_inserted_junk() {
 }
 
 #[test]
+fn legacy_seek_points_follow_parallel_output_and_include_a_partial_last_frame() {
+    let mut config = tak::EncoderConfig::from(Format {
+        rate: 8000,
+        channels: 1,
+        ..PCM
+    });
+    config.legacy = true;
+    config.threads = 3;
+    let size = 750;
+    for len in [17, 8 * size, 16 * size + 1] {
+        let samples: Vec<_> = (0..len).map(|i| (i * 97) as i16 as i32).collect();
+        let mut encoder =
+            Encoder::with_sample_count(Cursor::new(Vec::new()), config.clone(), len as u64)
+                .unwrap();
+        encoder.write_samples(&samples).unwrap();
+        let data = encoder.finish().unwrap().into_inner();
+        let mut decoder = Decoder::new(Cursor::new(&data)).unwrap();
+        let (stride, offsets) = decoder.metadata().seek_table().unwrap();
+        assert_eq!(stride, 8);
+        assert_eq!(offsets.len(), (len - 1) / (8 * size));
+        for i in (0..len).step_by(8 * size).rev() {
+            decoder.seek(i as u64).unwrap();
+            assert_eq!(
+                decoder.next_frame().unwrap().unwrap(),
+                &samples[i..(i + size).min(len)]
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_seeks_in_variable_size_frames_without_a_locator() {
     let mut samples = vec![0; 4096 * 2 * 5];
     let mut seed = 3u32;

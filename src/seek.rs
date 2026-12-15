@@ -81,10 +81,7 @@ pub(crate) fn locate(
             .checked_add(offset)
             .ok_or(InvalidData("frame offset overflow"))
     };
-    let (stride, offsets) = match &meta.table {
-        Some(table) => (table.stride, &table.offsets),
-        None => (STRIDE, &cache.0),
-    };
+    let (stride, offsets) = meta.seek_table().unwrap_or((STRIDE, &cache.0));
     let i = (target / stride).min(offsets.len() as u64) as usize;
     let first = i as u64 * stride;
     let mut low = if i == 0 {

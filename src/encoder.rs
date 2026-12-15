@@ -4,7 +4,7 @@ use crate::{
     Error::InvalidInput,
     Format, PcmLayout, Result, StreamInfo, WaveMetadata,
     bits::{Writer, crc24},
-    container::MAX_SAMPLES,
+    container::{INDEX_MASK, MAX_SAMPLES, SeekTable},
     md5::Md5,
     parallel::{Packet, Queue},
 };
@@ -58,6 +58,93 @@ struct FileHeader<W> {
     md5: Md5,
 }
 
+// TAK 1.0 players need block 2 even to seek within the first frame.
+// With unknown input length, reserve a fixed area and thin it as needed.
+struct LegacyIndex {
+    table: SeekTable,
+    slots: usize,
+    frame: u64,
+}
+
+impl LegacyIndex {
+    fn new(info: StreamInfo) -> Self {
+        let mut stride = 8;
+        let slots = match info.total_samples {
+            Some(n) => {
+                let last = (n - 1) / info.frame_samples() as u64;
+                while last / stride > u64::from(INDEX_MASK) {
+                    stride *= 2;
+                }
+                (last / stride) as usize
+            }
+            None => 600,
+        };
+        Self {
+            table: SeekTable {
+                stride,
+                offsets: Vec::new(),
+            },
+            slots,
+            frame: 0,
+        }
+    }
+
+    fn record(&mut self, offset: u64) {
+        let frame = self.frame;
+        self.frame += 1;
+        let SeekTable { stride, offsets } = &mut self.table;
+        if frame == 0 || !frame.is_multiple_of(*stride) {
+            return;
+        }
+        if offsets.len() == self.slots {
+            if *stride == 2048 {
+                return;
+            }
+            *stride *= 2;
+            for i in 0..offsets.len() / 2 {
+                offsets[i] = offsets[2 * i + 1];
+            }
+            offsets.truncate(offsets.len() / 2);
+        }
+        if frame.is_multiple_of(*stride) {
+            offsets.push(offset);
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        self.table.write(out);
+        let unused = self.slots - self.table.offsets.len();
+        if unused > 0 {
+            let padding = unused * 5 - 4;
+            out.push(5);
+            out.extend_from_slice(&(padding as u32).to_le_bytes()[..3]);
+            out.resize(out.len() + padding, 0);
+        }
+    }
+}
+
+#[test]
+fn thinning_a_legacy_index_keeps_offsets_aligned_and_header_size_fixed() {
+    let mut index = LegacyIndex {
+        frame: 0,
+        slots: 4,
+        table: SeekTable {
+            stride: 8,
+            offsets: Vec::new(),
+        },
+    };
+    let mut before = Vec::new();
+    index.write(&mut before);
+    for frame in 0..=100 {
+        index.record(frame * frame);
+    }
+    let mut after = Vec::new();
+    index.write(&mut after);
+    assert_eq!(before.len(), after.len());
+    assert_eq!(index.table.stride, 32);
+    assert_eq!(index.table.offsets, [32 * 32, 64 * 64, 96 * 96]);
+}
+
 /// Incremental TAK encoder. Call [finish](Self::finish) to write the last frame.
 #[must_use = "call finish to complete the stream"]
 pub struct Encoder<W> {
@@ -71,18 +158,33 @@ pub struct Encoder<W> {
     bytes: u64,
     failed: bool,
     file: Option<FileHeader<W>>,
+    index: Option<LegacyIndex>,
 }
 
 impl<W: Write + Seek> Encoder<W> {
     /// Start a file at the current position. Finishing fills in the sample
-    /// count, last-frame locator and audio MD5.
-    pub fn new(mut output: W, config: impl Into<EncoderConfig>) -> Result<Self> {
+    /// count, last-frame locator and audio MD5. Legacy files reserve 600 seek points.
+    pub fn new(output: W, config: impl Into<EncoderConfig>) -> Result<Self> {
+        Self::file(output, config.into(), None)
+    }
+
+    /// Start a file with a known length per channel. This lets the legacy
+    /// encoder reserve exactly enough space for the seek table.
+    pub fn with_sample_count(
+        output: W,
+        config: impl Into<EncoderConfig>,
+        total_samples: u64,
+    ) -> Result<Self> {
+        Self::file(output, config.into(), Some(total_samples))
+    }
+
+    fn file(mut output: W, config: EncoderConfig, total_samples: Option<u64>) -> Result<Self> {
         let file = FileHeader {
             start: output.stream_position()?,
             seek: W::seek,
             md5: Md5::new(),
         };
-        Self::start(output, config.into(), None, Some(file))
+        Self::start(output, config, total_samples, Some(file))
     }
 }
 
@@ -93,6 +195,7 @@ impl<W: Write> Encoder<W> {
     }
 
     /// Start a non-seekable stream with an exact sample count per channel.
+    /// The stream omits the seek table, last-frame locator and audio MD5.
     pub fn streaming(
         output: W,
         config: impl Into<EncoderConfig>,
@@ -127,6 +230,7 @@ impl<W: Write> Encoder<W> {
             values: 0,
             bytes: 0,
             failed: false,
+            index: (config.legacy && file.is_some()).then(|| LegacyIndex::new(info)),
             file,
         };
         let mut header = encoder.header(encoder.file.as_ref().map(|_| (0, [0; 16])));
@@ -145,6 +249,9 @@ impl<W: Write> Encoder<W> {
         stream.finish(&mut out);
         out[5] = (out.len() - 8) as u8;
         if let Some((last_len, md5)) = file {
+            if let Some(index) = &self.index {
+                index.write(&mut out);
+            }
             out.extend([7, 11, 0, 0]);
             let offset = self.bytes - last_len as u64;
             let mut w = Writer::default();
@@ -221,6 +328,9 @@ impl<W: Write> Encoder<W> {
     fn flush_packet(&mut self) -> Result<usize> {
         let len = self.packet.bytes.len();
         self.output.write_all(&self.packet.bytes)?;
+        if let Some(index) = &mut self.index {
+            index.record(self.bytes);
+        }
         if let Some(file) = &mut self.file {
             file.md5
                 .update_pcm(&self.packet.samples, self.info.format.bits);
