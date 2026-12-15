@@ -19,7 +19,12 @@ pub enum Frame<'a> {
     /// Interleaved, signed PCM.
     Samples(&'a [i32]),
     /// Missing samples per channel. An empty range indicates skipped junk bytes.
-    Gap { samples: Range<u64>, error: Error },
+    Gap {
+        /// Half-open range in the original stream.
+        samples: Range<u64>,
+        /// The first decoding error in this gap.
+        error: Error,
+    },
 }
 
 enum State {
@@ -61,10 +66,12 @@ impl<R: Read> Decoder<R> {
         })
     }
 
+    /// Coding parameters read from the file header.
     pub fn info(&self) -> StreamInfo {
         self.info
     }
 
+    /// Header metadata. Use [Self::read_tags] for trailing APEv2 fields.
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }

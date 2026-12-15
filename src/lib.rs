@@ -2,7 +2,24 @@
 
 //! Lossless TAK audio. Use [Encoder] and [Decoder] to stream PCM, or [encode]
 //! and [decode] for complete buffers. Positions and lengths are per channel.
+//!
+//! ```
+//! use std::io::Cursor;
+//! use tak::{Decoder, Encoder, Format};
+//!
+//! let format = Format { rate: 44100, channels: 2, bits: 16 };
+//! let mut encoder = Encoder::new(Cursor::new(Vec::new()), format)?;
+//! encoder.write_samples(&[10, -10, 20, -20])?;
+//! let bytes = encoder.finish()?.into_inner();
+//!
+//! let mut decoder = Decoder::new(Cursor::new(bytes))?;
+//! decoder.seek(1)?;
+//! assert_eq!(decoder.next_frame()?.unwrap(), [20, -20]);
+//! assert!(decoder.next_frame()?.is_none());
+//! # Ok::<(), tak::Error>(())
+//! ```
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 mod ape;
 mod bits;
@@ -33,8 +50,11 @@ const MAX_CHANNELS: usize = 6;
 /// Integer PCM format. All samples in the Rust API are signed and unscaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
+    /// Samples per second per channel.
     pub rate: u32,
+    /// Number of interleaved channels, from 1 to 6.
     pub channels: usize,
+    /// Storage width of each sample, 8, 16 or 24 bits.
     pub bits: u32,
 }
 
@@ -58,16 +78,21 @@ impl Format {
     }
 }
 
+/// A complete PCM recording in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audio {
+    /// Sample rate in Hz.
     pub rate: u32,
+    /// Number of interleaved channels.
     pub channels: usize,
+    /// Storage width in bits per sample.
     pub bits: u32,
     /// Interleaved, sign-extended, unscaled PCM.
     pub samples: Vec<i32>,
 }
 
 impl Audio {
+    /// PCM format without the sample buffer.
     pub fn format(&self) -> Format {
         Format {
             rate: self.rate,

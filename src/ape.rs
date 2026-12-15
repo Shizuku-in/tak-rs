@@ -14,24 +14,34 @@ const HAS_HEADER: u32 = 1 << 31;
 const IS_HEADER: u32 = 1 << 29;
 const MAX_ITEMS: usize = 100;
 
+/// A trailing APEv2 tag containing up to 100 items.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApeTag {
+    /// Fields in file order. Keys are unique ignoring ASCII case.
     pub items: Vec<ApeItem>,
+    /// Advisory read-only flag stored in the tag.
     pub read_only: bool,
 }
 
+/// One named APEv2 field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApeItem {
+    /// 2 to 255 printable ASCII characters, excluding `=`.
     pub key: String,
+    /// Typed field contents.
     pub value: ApeValue,
+    /// Advisory read-only flag stored in the field.
     pub read_only: bool,
 }
 
+/// Contents of an APEv2 field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApeValue {
     /// Multiple text values are separated by NUL bytes.
     Text(String),
+    /// Opaque bytes, such as embedded cover art.
     Binary(Vec<u8>),
+    /// A reference to an external resource. It is never resolved.
     External(String),
 }
 
@@ -44,8 +54,10 @@ fn valid_key(key: &str) -> bool {
 }
 
 impl ApeTag {
+    /// Maximum serialized size in bytes, excluding the optional header.
     pub const MAX_SIZE: usize = 16 * 1024 * 1024;
 
+    /// Find a field by ASCII case-insensitive key.
     pub fn get(&self, key: &str) -> Option<&ApeValue> {
         self.items
             .iter()
@@ -53,6 +65,7 @@ impl ApeTag {
             .map(|item| &item.value)
     }
 
+    /// Return a text field, preserving any NUL separators.
     pub fn text(&self, key: &str) -> Option<&str> {
         match self.get(key)? {
             ApeValue::Text(text) => Some(text),

@@ -2,8 +2,13 @@
 name = "tak-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94"
 description = "TAK lossless audio codec"
 license = "MPL-2.0"
+repository = "https://github.com/Shizuku-in/tak-rs"
+keywords = ["tak", "audio", "lossless", "codec", "pcm"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+include = ["src/**", "tests/**", "README.md", "LICENSE", "Cargo.lock"]
 publish = false
 
 [lib]

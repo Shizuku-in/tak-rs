@@ -15,11 +15,14 @@ pub(crate) const INDEX_MASK: u32 = (1 << 21) - 1;
 /// in channel order. Zero denotes an unspecified or unused channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PcmLayout {
+    /// Significant bits within the PCM storage width.
     pub valid_bits: u32,
+    /// Speaker IDs in interleaving order.
     pub speakers: [u8; MAX_CHANNELS],
 }
 
 impl PcmLayout {
+    /// Convert a WAV channel mask to ascending speaker IDs.
     pub fn from_mask(valid_bits: u32, mut mask: u32) -> Result<Self> {
         if mask.count_ones() > MAX_CHANNELS as u32 {
             return Err(InvalidInput("too many speakers"));
@@ -57,10 +60,14 @@ impl PcmLayout {
     }
 }
 
+/// Coding parameters shared by all frames in a TAK stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamInfo {
+    /// TAK codec ID. The decoder supports 0, 2 and 4.
     pub codec: u32,
+    /// Decoded PCM format.
     pub format: Format,
+    /// Optional bit-depth and speaker assignments.
     pub layout: Option<PcmLayout>,
     /// Samples per channel. Some streaming inputs omit this value.
     pub total_samples: Option<u64>,
@@ -193,11 +200,14 @@ impl StreamInfo {
 /// Bytes surrounding the PCM data in the original WAV file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveMetadata {
+    /// All bytes before the first PCM sample.
     pub head: Vec<u8>,
+    /// Bytes following the PCM data, including padding.
     pub tail: Vec<u8>,
 }
 
 impl WaveMetadata {
+    /// Maximum combined header and trailer size accepted by the encoder.
     pub const MAX_SIZE: usize = 1 << 20;
 
     fn read(data: &[u8]) -> Result<Self> {
@@ -233,12 +243,14 @@ impl WaveMetadata {
     }
 }
 
+/// Optional data stored before the first audio frame.
 #[derive(Debug, Default)]
 pub struct Metadata {
     /// Original encoder version as major, minor, patch.
     pub encoder_version: Option<[u8; 3]>,
     /// Digest of interleaved little-endian PCM as stored in a WAV file.
     pub md5: Option<[u8; 16]>,
+    /// Original WAV header and trailer, if preserved.
     pub wave: Option<WaveMetadata>,
     pub(crate) last: Option<(u64, u32)>,
     pub(crate) table: Option<SeekTable>,

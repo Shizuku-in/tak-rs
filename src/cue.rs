@@ -8,6 +8,7 @@ use crate::{
 /// A single-file CUE track from INDEX 01 up to the next INDEX 01.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CueTrack {
+    /// Track number as declared by the sheet.
     pub number: u8,
     /// Start sample per channel, inclusive.
     pub start: u64,

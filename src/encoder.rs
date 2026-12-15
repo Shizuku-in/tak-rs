@@ -13,20 +13,27 @@ use std::io::{self, Seek, SeekFrom, Write};
 /// Encoder effort. All settings preserve the original PCM samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Compression {
+    /// Short predictors and one subframe per channel.
     Fast,
+    /// Adaptive prediction and optional subframe splitting.
     #[default]
     Balanced,
+    /// Search additional channel transforms, longer filters and more splits.
     High,
 }
 
 /// Optional settings for [Encoder]. A [Format] alone selects the defaults.
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
+    /// Format of the interleaved input samples.
     pub format: Format,
+    /// Compression effort for each frame.
     pub compression: Compression,
     /// Frames to compress concurrently. The default of 1 uses only the calling thread.
     pub threads: u8,
+    /// Significant bits and speaker assignments, if known.
     pub layout: Option<PcmLayout>,
+    /// Original WAV bytes to store alongside the audio.
     pub wave: Option<WaveMetadata>,
 }
 
