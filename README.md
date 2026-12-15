@@ -1,6 +1,6 @@
 # tak-rs
 
-TAK lossless audio codec in safe Rust with no dependencies. Encodes TAK 2.x and decodes TAK 1.x and 2.x for 8, 16 and 24-bit mono or stereo PCM.
+TAK lossless audio codec in safe Rust with no dependencies. Encodes TAK 2.x and decodes TAK 1.x and 2.x for 8, 16 and 24-bit PCM with up to six channels.
 
 ## Usage
 

@@ -133,3 +133,28 @@ fn seeking_skips_damaged_audio_but_rewind_checks_it() {
     decoder.seek(0).unwrap();
     assert!(matches!(decoder.next_frame(), Err(Error::CrcMismatch)));
 }
+
+#[test]
+fn extended_stream_info_preserves_surround_layout_without_wav_metadata() {
+    let layout = tak::PcmLayout::from_mask(20, 0x60f).unwrap();
+    let mut config = tak::EncoderConfig::from(Format {
+        rate: 48000,
+        channels: 6,
+        bits: 24,
+    });
+    config.layout = Some(layout);
+    let mut encoder = Encoder::new(Cursor::new(Vec::new()), config).unwrap();
+    let signal: Vec<_> = (0..4103)
+        .flat_map(|i| [i << 4, -i << 4, i << 5, 0, 16, -16])
+        .collect();
+    encoder.write_samples(&signal).unwrap();
+    let mut file = encoder.finish().unwrap();
+    file.set_position(0);
+    let mut decoder = Decoder::new(file).unwrap();
+    assert_eq!(decoder.info().codec, 4);
+    assert_eq!(decoder.info().layout, Some(layout));
+    assert_eq!(layout.speakers, [1, 2, 3, 4, 10, 11]);
+    assert_eq!(layout.channel_mask(), Some(0x60f));
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &signal[..4096 * 6]);
+    assert_eq!(decoder.next_frame().unwrap().unwrap(), &signal[4096 * 6..]);
+}

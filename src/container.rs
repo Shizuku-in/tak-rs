@@ -2,7 +2,7 @@
 
 use crate::{
     Error::{CrcMismatch, InvalidData, InvalidInput, Unsupported},
-    Format, Result,
+    Format, MAX_CHANNELS, Result,
     bits::{Reader, Writer, crc24},
 };
 use std::io::{self, BufReader, Read};
@@ -10,24 +10,83 @@ use std::io::{self, BufReader, Read};
 pub(crate) const MAX_SAMPLES: u64 = (1 << 35) - 1;
 pub(crate) const INDEX_MASK: u32 = (1 << 21) - 1;
 
+/// Extended PCM information. Speaker IDs are one-based WAV mask bit positions
+/// in channel order. Zero denotes an unspecified or unused channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmLayout {
+    pub valid_bits: u32,
+    pub speakers: [u8; MAX_CHANNELS],
+}
+
+impl PcmLayout {
+    pub fn from_mask(valid_bits: u32, mut mask: u32) -> Result<Self> {
+        if mask.count_ones() > MAX_CHANNELS as u32 {
+            return Err(InvalidInput("too many speakers"));
+        }
+        let mut speakers = [0; MAX_CHANNELS];
+        for id in &mut speakers {
+            if mask == 0 {
+                break;
+            }
+            *id = mask.trailing_zeros() as u8 + 1;
+            mask &= mask - 1;
+        }
+        Ok(Self {
+            valid_bits,
+            speakers,
+        })
+    }
+
+    /// WAV mask if the speaker order is representable without reordering PCM.
+    pub fn channel_mask(self) -> Option<u32> {
+        let mut mask = 0;
+        let mut previous = 0;
+        for id in self.speakers {
+            if id != 0 {
+                if id <= previous || id > 32 {
+                    return None;
+                }
+                mask |= 1 << (id - 1);
+                previous = id;
+            } else {
+                previous = u8::MAX;
+            }
+        }
+        Some(mask)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamInfo {
     pub codec: u32,
     pub format: Format,
+    pub layout: Option<PcmLayout>,
     /// Samples per channel. Some streaming inputs omit this value.
     pub total_samples: Option<u64>,
     size: u32,
 }
 
 impl StreamInfo {
-    pub(crate) fn new(format: Format, total_samples: Option<u64>) -> Result<Self> {
+    pub(crate) fn new(
+        format: Format,
+        layout: Option<PcmLayout>,
+        total_samples: Option<u64>,
+    ) -> Result<Self> {
         format.validate()?;
+        if let Some(layout) = layout
+            && (!(1..=format.bits).contains(&layout.valid_bits)
+                || layout.speakers.iter().any(|&id| id > 63)
+                || layout.speakers[format.channels..].iter().any(|&id| id != 0))
+        {
+            return Err(InvalidInput("invalid PCM layout"));
+        }
         if total_samples.is_some_and(|n| !(1..=MAX_SAMPLES).contains(&n)) {
             return Err(InvalidInput("invalid sample count"));
         }
         Ok(Self {
-            codec: 2,
+            codec: if format.channels > 2 { 4 } else { 2 },
             format,
+            layout,
             total_samples,
             size: if format.rate < 44100 { 0 } else { 4 },
         })
@@ -52,12 +111,22 @@ impl StreamInfo {
         w.put(self.format.rate - 6000, 18);
         w.put(self.format.bits - 8, 5);
         w.put(self.format.channels as u32 - 1, 4);
-        w.put(0, 1);
+        w.put(u32::from(self.layout.is_some()), 1);
+        if let Some(layout) = self.layout {
+            w.put(layout.valid_bits - 1, 5);
+            let assigned = layout.speakers.iter().any(|&s| s != 0);
+            w.put(u32::from(assigned), 1);
+            if assigned {
+                for &s in &layout.speakers[..self.format.channels] {
+                    w.put(u32::from(s), 6);
+                }
+            }
+        }
     }
 
     fn read(r: &mut Reader<impl Read>) -> Result<Self> {
         let codec = r.get(6)?;
-        if !matches!(codec, 0 | 2) {
+        if !matches!(codec, 0 | 2 | 4) {
             return Err(Unsupported("unsupported TAK codec"));
         }
         r.get(4)?;
@@ -69,15 +138,8 @@ impl StreamInfo {
         let rate = r.get(18)? + 6000;
         let bits = r.get(5)? + 8;
         let channels = r.get(4)? as usize + 1;
-        if r.get(1)? != 0 {
-            if r.get(5)? + 1 != bits {
-                return Err(Unsupported("unsupported valid bit depth"));
-            }
-            if r.get(1)? != 0 {
-                for _ in 0..channels {
-                    r.get(6)?;
-                }
-            }
+        if codec != 4 && channels > 2 {
+            return Err(InvalidData("too many channels for TAK codec"));
         }
         let format = Format {
             rate,
@@ -85,9 +147,28 @@ impl StreamInfo {
             channels,
         };
         format.validate()?;
+        let layout = if r.get(1)? != 0 {
+            let valid_bits = r.get(5)? + 1;
+            if valid_bits > bits {
+                return Err(InvalidData("invalid PCM bit depth"));
+            }
+            let mut speakers = [0; MAX_CHANNELS];
+            if r.get(1)? != 0 {
+                for id in &mut speakers[..channels] {
+                    *id = r.get(6)? as u8;
+                }
+            }
+            Some(PcmLayout {
+                valid_bits,
+                speakers,
+            })
+        } else {
+            None
+        };
         let info = Self {
             codec,
             format,
+            layout,
             total_samples: (count != 0).then_some(count),
             size,
         };

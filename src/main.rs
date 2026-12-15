@@ -88,6 +88,7 @@ fn encode(input: &OsStr, output: &OsStr, preserve: bool, ignore_size: bool) -> R
     };
     let config = EncoderConfig {
         format: header.format,
+        layout: header.layout,
         wave,
     };
     if output == "-" {
@@ -145,6 +146,12 @@ fn info(input: &OsStr) -> Result<()> {
     writeln!(out, "Sample rate: {} Hz", format.rate)?;
     writeln!(out, "Channels: {}", format.channels)?;
     writeln!(out, "Bits per sample: {}", format.bits)?;
+    if let Some(layout) = info.layout {
+        writeln!(out, "Valid bits: {}", layout.valid_bits)?;
+        if let Some(mask) = layout.channel_mask() {
+            writeln!(out, "Channel mask: {mask:#x}")?;
+        }
+    }
     writeln!(out, "Frame samples: {}", info.frame_samples())?;
     if let Some(n) = info.total_samples {
         writeln!(out, "Samples per channel: {n}")?;

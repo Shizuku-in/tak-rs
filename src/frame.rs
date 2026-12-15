@@ -2,7 +2,7 @@
 
 use crate::Error::InvalidData;
 use crate::{
-    Result, StreamInfo,
+    MAX_CHANNELS, Result, StreamInfo,
     bits::{Reader, Writer},
     predict,
 };
@@ -14,7 +14,7 @@ fn magnitude(x: i32) -> u32 {
 
 // A first sample is stored separately for each channel. Stereo transforms
 // operate on differences only, before those samples are integrated back.
-fn decorrelate([left, right]: &mut [Vec<i32>; 2]) -> u32 {
+fn decorrelate(left: &mut [i32], right: &mut [i32]) -> u32 {
     let mut costs = [0; 4];
     for (&l, &r) in left[1..].iter().zip(&right[1..]) {
         let side = r - l;
@@ -39,11 +39,51 @@ fn decorrelate([left, right]: &mut [Vec<i32>; 2]) -> u32 {
     mode as u32
 }
 
+// Visit targets in reverse so each candidate source is still unmodified.
+fn multichannel(out: &mut Writer, planes: &mut [Vec<i32>]) {
+    let mut sources = [None; MAX_CHANNELS];
+    for channel in (1..planes.len()).rev() {
+        let (earlier, target) = planes.split_at_mut(channel);
+        let target = &mut target[0][1..];
+        let mut cost: u32 = target.iter().map(|&v| magnitude(v)).sum();
+        for (i, source) in earlier.iter().enumerate() {
+            let side: u32 = target
+                .iter()
+                .zip(&source[1..])
+                .map(|(&x, &y)| magnitude(x - y))
+                .sum();
+            if side + 6 < cost {
+                sources[channel] = Some(i);
+                cost = side;
+            }
+        }
+        if let Some(i) = sources[channel] {
+            for (x, &y) in target.iter_mut().zip(&earlier[i][1..]) {
+                *x -= y;
+            }
+        }
+    }
+    if sources.iter().all(Option::is_none) {
+        out.put(0, 1);
+        return;
+    }
+    out.put(1, 1);
+    out.put(planes.len() as u32 - 1, 4);
+    for (i, source) in sources.iter().take(planes.len()).enumerate() {
+        out.put(i as u32, 4);
+        out.put(u32::from(source.is_some()), 1);
+        if let Some(index) = source {
+            out.put(0, 2); // Difference from an earlier channel.
+            out.put(*index as u32, 4);
+        }
+    }
+}
+
 pub fn encode(info: StreamInfo, chunk: &[i32]) -> Writer {
     let mut out = Writer::default();
     let len = chunk.len() / info.format.channels;
-    let mut planes = [Vec::new(), Vec::new()];
-    let mut params = [(0, 0); 2];
+    let mut planes = [const { Vec::new() }; MAX_CHANNELS];
+    let mut params = [(0, 0); MAX_CHANNELS];
     for c in 0..info.format.channels {
         let mut values: Vec<_> = chunk[c..]
             .iter()
@@ -84,10 +124,16 @@ pub fn encode(info: StreamInfo, chunk: &[i32]) -> Writer {
     if len < 16 {
         return out;
     }
-    let stereo = if info.format.channels == 2 {
-        decorrelate(&mut planes)
-    } else {
-        0
+    let stereo = match info.format.channels {
+        1 => 0,
+        2 => {
+            let [left, right, ..] = &mut planes;
+            decorrelate(left, right)
+        }
+        n => {
+            multichannel(&mut out, &mut planes[..n]);
+            0
+        }
     };
     for (values, (shift, order)) in planes[..info.format.channels].iter().zip(params) {
         out.put(u32::from(shift != 0), 1);
@@ -113,6 +159,66 @@ pub fn integrate(values: &mut [i32], order: usize) {
     }
 }
 
+// Each multichannel entry either codes one channel, or a mid/side pair.
+// Other transforms refer back to a previously reconstructed channel.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    channel: usize,
+    source: usize,
+    mode: u32,
+}
+
+fn read_order(r: &mut Reader<impl Read>, entries: &mut [Entry]) -> Result<usize> {
+    let n = r.get(4)? as usize + 1;
+    if n > entries.len() {
+        return Err(InvalidData("too many channel entries"));
+    }
+    let channels = entries.len();
+    let mut seen = [false; MAX_CHANNELS];
+    for entry in &mut entries[..n] {
+        let c = r.get(4)? as usize;
+        if c >= channels || seen[c] {
+            return Err(InvalidData("invalid channel index"));
+        }
+        entry.channel = c;
+        if r.get(1)? != 0 {
+            entry.mode = [1, 3, 4, 6][r.get(2)? as usize];
+            let source = r.get(4)? as usize;
+            if source >= channels || source == c || seen[source] == (entry.mode == 3) {
+                return Err(InvalidData("invalid channel reference"));
+            }
+            entry.source = source;
+            seen[source] = true;
+        }
+        seen[c] = true;
+    }
+    if !seen[..channels].iter().all(|&v| v) {
+        return Err(InvalidData("incomplete channel map"));
+    }
+    Ok(n)
+}
+
+fn channel(
+    info: StreamInfo,
+    r: &mut Reader<impl Read>,
+    values: &mut [i32],
+) -> Result<(u32, usize)> {
+    if values.len() < 16 {
+        for v in values {
+            *v = r.signed(info.format.bits)?;
+        }
+        return Ok((0, 0));
+    }
+    let shift = if r.get(1)? == 0 { 0 } else { r.get(4)? + 1 };
+    if shift >= info.format.bits {
+        return Err(InvalidData("invalid sample shift"));
+    }
+    values[0] = r.signed(info.format.bits - shift)?;
+    let order = r.get(2)? as usize;
+    predict::subframes(r, &mut values[1..], info.format.rate)?;
+    Ok((shift, order))
+}
+
 pub fn decode(
     info: StreamInfo,
     len: usize,
@@ -122,35 +228,47 @@ pub fn decode(
     if info.codec == 0 && len >= 16 {
         return crate::legacy::decode(info, len, r, samples);
     }
-    let mut planes = [Vec::new(), Vec::new()];
-    let mut params = [(0, 0); 2];
-    for (c, values) in planes[..info.format.channels].iter_mut().enumerate() {
-        values.resize(len, 0);
-        if len < 16 {
-            for v in values {
-                *v = r.signed(info.format.bits)?;
-            }
-            continue;
+    let channels = info.format.channels;
+    let mut planes = [const { Vec::new() }; MAX_CHANNELS];
+    let mut params = [(0, 0); MAX_CHANNELS];
+    let mut entries = [Entry::default(); MAX_CHANNELS];
+    let count = if info.codec == 4 && len >= 16 && r.get(1)? != 0 {
+        read_order(r, &mut entries[..channels])?
+    } else {
+        for (i, entry) in entries[..channels].iter_mut().enumerate() {
+            entry.channel = i;
         }
-        let shift = if r.get(1)? == 0 { 0 } else { r.get(4)? + 1 };
-        if shift >= info.format.bits {
-            return Err(InvalidData("invalid sample shift"));
+        channels
+    };
+    for &Entry {
+        channel: c,
+        source,
+        mode,
+    } in &entries[..count]
+    {
+        if mode == 3 {
+            planes[source].resize(len, 0);
+            params[source] = channel(info, r, &mut planes[source])?;
         }
-        values[0] = r.signed(info.format.bits - shift)?;
-        params[c] = (shift, r.get(2)? as usize);
-        predict::subframes(r, &mut values[1..], info.format.rate)?;
+        planes[c].resize(len, 0);
+        params[c] = channel(info, r, &mut planes[c])?;
+        if mode != 0 {
+            let [left, right] = planes.get_disjoint_mut([source, c]).unwrap();
+            predict::restore_pair(r, &mut left[1..], &mut right[1..], mode)?;
+        }
     }
-    if info.format.channels == 2 && len >= 16 {
-        predict::stereo(r, &mut planes, info.format.rate)?;
+    if info.codec == 2 && channels == 2 && len >= 16 {
+        let [left, right, ..] = &mut planes;
+        predict::stereo(r, left, right, info.format.rate)?;
     }
-    for (values, (shift, order)) in planes.iter_mut().zip(params) {
+    for (values, (shift, order)) in planes.iter_mut().zip(params).take(channels) {
         integrate(values, order);
         for value in values {
             *value <<= shift;
         }
     }
     for i in 0..len {
-        for plane in &planes[..info.format.channels] {
+        for plane in &planes[..channels] {
             samples.push(plane[i]);
         }
     }

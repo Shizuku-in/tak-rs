@@ -238,8 +238,12 @@ pub fn subframes(r: &mut Reader<impl Read>, values: &mut [i32], rate: u32) -> Re
     Ok(())
 }
 
-fn stereo_block(r: &mut Reader<impl Read>, left: &mut [i32], right: &mut [i32]) -> Result<()> {
-    let mode = r.get(3)?;
+pub fn restore_pair(
+    r: &mut Reader<impl Read>,
+    left: &mut [i32],
+    right: &mut [i32],
+    mode: u32,
+) -> Result<()> {
     if mode < 4 {
         for (l, r) in left.iter_mut().zip(right) {
             match mode {
@@ -254,7 +258,7 @@ fn stereo_block(r: &mut Reader<impl Read>, left: &mut [i32], right: &mut [i32]) 
         }
         return Ok(());
     }
-    let (source, target) = if mode % 2 == 0 {
+    let (source, target) = if mode.is_multiple_of(2) {
         (left, right)
     } else {
         (right, left)
@@ -294,18 +298,24 @@ fn stereo_block(r: &mut Reader<impl Read>, left: &mut [i32], right: &mut [i32]) 
     Ok(())
 }
 
-pub fn stereo(r: &mut Reader<impl Read>, planes: &mut [Vec<i32>; 2], rate: u32) -> Result<()> {
-    let [left, right] = planes;
+pub fn stereo(
+    r: &mut Reader<impl Read>,
+    left: &mut [i32],
+    right: &mut [i32],
+    rate: u32,
+) -> Result<()> {
     let mut start = 1;
     if r.get(1)? != 0 {
         let end = 1 + r.get(6)? as usize * (rate as usize).div_ceil(2048) * 8;
         if end <= 1 || end >= left.len() {
             return Err(InvalidData("invalid stereo boundary"));
         }
-        stereo_block(r, &mut left[1..end], &mut right[1..end])?;
+        let mode = r.get(3)?;
+        restore_pair(r, &mut left[1..end], &mut right[1..end], mode)?;
         start = end;
     }
-    stereo_block(r, &mut left[start..], &mut right[start..])
+    let mode = r.get(3)?;
+    restore_pair(r, &mut left[start..], &mut right[start..], mode)
 }
 
 #[cfg(test)]

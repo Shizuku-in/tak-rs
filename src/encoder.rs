@@ -2,7 +2,7 @@
 
 use crate::{
     Error::InvalidInput,
-    Format, Result, StreamInfo, WaveMetadata,
+    Format, PcmLayout, Result, StreamInfo, WaveMetadata,
     bits::{Writer, crc24},
     container::MAX_SAMPLES,
     frame,
@@ -14,12 +14,17 @@ use std::io::{self, Seek, SeekFrom, Write};
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
     pub format: Format,
+    pub layout: Option<PcmLayout>,
     pub wave: Option<WaveMetadata>,
 }
 
 impl From<Format> for EncoderConfig {
     fn from(format: Format) -> Self {
-        Self { format, wave: None }
+        Self {
+            format,
+            layout: None,
+            wave: None,
+        }
     }
 }
 
@@ -70,7 +75,7 @@ impl<W: Write> Encoder<W> {
         total_samples: Option<u64>,
         file: Option<FileHeader<W>>,
     ) -> Result<Self> {
-        let info = StreamInfo::new(config.format, total_samples)?;
+        let info = StreamInfo::new(config.format, config.layout, total_samples)?;
         let mut encoder = Self {
             output,
             info,
@@ -90,10 +95,11 @@ impl<W: Write> Encoder<W> {
     }
 
     fn header(&self, file: Option<(usize, [u8; 16])>) -> Vec<u8> {
-        let mut out = b"tBaK\x01\x0d\0\0".to_vec();
+        let mut out = b"tBaK\x01\0\0\0".to_vec();
         let mut stream = Writer::default();
         self.info.write(&mut stream);
         stream.finish(&mut out);
+        out[5] = (out.len() - 8) as u8;
         if let Some((last_len, md5)) = file {
             out.extend([7, 11, 0, 0]);
             let offset = self.bytes - last_len as u64;

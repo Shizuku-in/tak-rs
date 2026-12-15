@@ -45,8 +45,16 @@ fn signal(rate: u32, channels: usize, bits: u32) -> Audio {
             }
         };
         samples.push(a);
-        if channels == 2 {
+        if channels >= 2 {
             samples.push(if i % 503 == 0 { peak - 1 } else { a / 2 });
+            for c in 2..channels as i32 {
+                samples.push(match c {
+                    2 => a,
+                    3 => 0,
+                    4 => -(a / 2),
+                    _ => a / 4,
+                });
+            }
         }
     }
     Audio {
@@ -84,6 +92,8 @@ fn interop() {
         (44100, 2, 16),
         (48000, 2, 24),
         (96000, 1, 24),
+        (44100, 4, 16),
+        (48000, 6, 24),
     ] {
         let input = wave(&signal(rate, channels, bits));
         fs::write(dir.join("input.wav"), &input).unwrap();

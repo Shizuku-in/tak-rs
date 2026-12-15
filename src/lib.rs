@@ -16,11 +16,13 @@ mod predict;
 mod residual;
 mod seek;
 
-pub use container::{Metadata, StreamInfo, WaveMetadata};
+pub use container::{Metadata, PcmLayout, StreamInfo, WaveMetadata};
 pub use decoder::Decoder;
 pub use encoder::{Encoder, EncoderConfig};
 pub use error::{Error, Result};
 use std::io::Cursor;
+
+const MAX_CHANNELS: usize = 6;
 
 /// Integer PCM format. All samples in the Rust API are signed and unscaled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +34,12 @@ pub struct Format {
 
 impl Format {
     pub fn validate(self) -> Result<()> {
-        if !matches!(self.channels, 1 | 2)
+        if !(1..=MAX_CHANNELS).contains(&self.channels)
             || !matches!(self.bits, 8 | 16 | 24)
             || !(6000..=262144).contains(&self.rate)
         {
             return Err(Error::Unsupported(
-                "expected mono or stereo 8/16/24-bit PCM at 6000..262144 Hz",
+                "expected 1 to 6 channels of 8/16/24-bit PCM at 6000..262144 Hz",
             ));
         }
         Ok(())

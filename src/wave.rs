@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use tak::{
     Decoder, Encoder,
     Error::{InvalidData, InvalidInput, Unsupported},
-    Format, Result, WaveMetadata,
+    Format, PcmLayout, Result, StreamInfo, WaveMetadata,
 };
 
 const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
@@ -25,7 +25,7 @@ fn align(f: Format) -> u64 {
     f.channels as u64 * u64::from(f.bits / 8)
 }
 
-fn parse_format(p: &[u8]) -> Result<Format> {
+fn parse_format(p: &[u8]) -> Result<(Format, Option<PcmLayout>)> {
     if p.len() < 16 {
         return Err(InvalidData("short WAV format"));
     }
@@ -34,25 +34,32 @@ fn parse_format(p: &[u8]) -> Result<Format> {
         rate: u32le(&p[4..]),
         bits: u32::from(u16le(&p[14..])),
     };
-    match u16le(p) {
-        1 => {}
-        0xfffe if p.len() >= 40 && u16le(&p[16..]) >= 22 && p[24..40] == PCM_GUID => {
+    let layout = match u16le(p) {
+        1 | 0xfffe if p.len() >= 40 && u16le(&p[16..]) >= 22 && p[24..40] == PCM_GUID => {
             let valid = u32::from(u16le(&p[18..]));
             if valid > format.bits {
                 return Err(InvalidData("invalid WAV bit depth"));
             }
+            let mask = u32le(&p[20..]);
+            if mask != 0 && mask.count_ones() as usize != format.channels {
+                return Err(InvalidData("WAV speaker count mismatch"));
+            }
+            let valid = if valid == 0 { format.bits } else { valid };
+            Some(PcmLayout::from_mask(valid, mask)?)
         }
+        1 => None,
         _ => return Err(Unsupported("expected integer PCM WAV")),
-    }
+    };
     format.validate()?;
     if u64::from(u16le(&p[12..])) != align(format) {
         return Err(InvalidData("invalid PCM block alignment"));
     }
-    Ok(format)
+    Ok((format, layout))
 }
 
 pub struct Header {
     pub format: Format,
+    pub layout: Option<PcmLayout>,
     pub samples: Option<u64>,
     head: u64,
     tail: Option<u64>,
@@ -77,7 +84,7 @@ impl Header {
             pos += 8;
             let len = u32le(&chunk[4..]);
             if &chunk[..4] == b"data" {
-                let format = format.ok_or(InvalidData("missing WAV format"))?;
+                let (format, layout) = format.ok_or(InvalidData("missing WAV format"))?;
                 let len = if ignore_size {
                     None
                 } else if len != u32::MAX {
@@ -100,6 +107,7 @@ impl Header {
                 };
                 return Ok(Self {
                     format,
+                    layout,
                     samples: len.map(|n| n / align(format)),
                     head: pos,
                     tail,
@@ -194,10 +202,11 @@ impl Header {
     }
 }
 
-fn wave_header(format: Format, count: Option<u64>, force_rf64: bool) -> Vec<u8> {
+fn wave_header(info: StreamInfo, count: Option<u64>, force_rf64: bool) -> Vec<u8> {
+    let format = info.format;
     let stride = align(format) as u16;
     let len = count.unwrap_or(0) * u64::from(stride);
-    let size = 36 + len + (len & 1);
+    let size = 36 + len + (len & 1) + if info.layout.is_some() { 24 } else { 0 };
     let rf64 = force_rf64 || size >= u64::from(u32::MAX);
     let unknown = rf64 || count.is_none();
     let mut out = Vec::new();
@@ -211,12 +220,22 @@ fn wave_header(format: Format, count: Option<u64>, force_rf64: bool) -> Vec<u8> 
         out.extend(count.unwrap_or(0).to_le_bytes());
         out.extend([0; 4]);
     }
-    out.extend(b"fmt \x10\0\0\0\x01\0");
+    if info.layout.is_some() {
+        out.extend(b"fmt \x28\0\0\0\xfe\xff");
+    } else {
+        out.extend(b"fmt \x10\0\0\0\x01\0");
+    }
     out.extend((format.channels as u16).to_le_bytes());
     out.extend(format.rate.to_le_bytes());
     out.extend((format.rate * u32::from(stride)).to_le_bytes());
     out.extend(stride.to_le_bytes());
     out.extend((format.bits as u16).to_le_bytes());
+    if let Some(layout) = info.layout {
+        out.extend(22u16.to_le_bytes());
+        out.extend((layout.valid_bits as u16).to_le_bytes());
+        out.extend(layout.channel_mask().unwrap_or(0).to_le_bytes());
+        out.extend(PCM_GUID);
+    }
     out.extend(b"data");
     out.extend(if unknown { u32::MAX } else { len as u32 }.to_le_bytes());
     out
@@ -261,7 +280,7 @@ pub fn decode(
         }
         out.write_all(&meta.head)?;
     } else {
-        out.write_all(&wave_header(format, length, patch))?;
+        out.write_all(&wave_header(info, length, patch))?;
     }
     let mut bytes = Vec::with_capacity(info.frame_samples() * format.channels * width);
     let mut skip = opt.start - decoder.position();
@@ -295,5 +314,5 @@ pub fn decode(
         out.write_all(&[0])?;
     }
     out.flush()?;
-    Ok(patch.then(|| wave_header(format, Some(count), true)))
+    Ok(patch.then(|| wave_header(info, Some(count), true)))
 }

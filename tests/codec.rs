@@ -95,3 +95,22 @@ fn reject_out_of_range_pcm() {
     };
     assert!(encode(&audio).is_err());
 }
+
+#[test]
+fn reference_surround_reorders_channels_and_restores_mid_side_pairs() {
+    // TAKC 2.3.3 -p4m encodes these five signals as two mid/side pairs
+    // and a third channel referencing one member of the first pair.
+    let expected: Vec<_> = (0..257)
+        .flat_map(|i| {
+            (1..=5).map(move |c| {
+                let phase = (f64::from(i + c) * 0.8).sin();
+                let common = (f64::from(i) * 0.25).sin();
+                (phase * 32767.0 * 0.7 + common * 32767.0 * 0.2) as i32
+            })
+        })
+        .collect();
+    let audio = decode(include_bytes!("data/surround.tak")).unwrap();
+    assert_eq!(audio.channels, 5);
+    assert_eq!(audio.samples, expected);
+    assert_eq!(decode(&encode(&audio).unwrap()).unwrap(), audio);
+}
